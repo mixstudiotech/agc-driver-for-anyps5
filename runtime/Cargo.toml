@@ -13,12 +13,28 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 default = []
 wddm = ["dep:windows-sys", "dep:windows"]
 libdrm-amdgpu = []
+# Frame snapshots for on-device replay (PLAN.html §15.4): the capture in the device thread and
+# `agc-player`. Not in the driver that ships.
+capture = []
+
+[[bin]]
+name = "agc-player"
+path = "src/bin/agc-player/main.rs"
+required-features = ["wddm", "capture"]
+
+# A frame snapshot as a Razor GPU capture.
+[[bin]]
+name = "agc-razor"
+path = "src/bin/agc-razor/main.rs"
+required-features = ["wddm", "capture"]
 
 [dependencies]
 shader = { path = "../shader" }
 pm4-defs = { path = "../pm4-proc/defs" }
+crc32fast = "1"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", optional = true, features = ["Wdk_Foundation", "Wdk_Graphics_Direct3D", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "=0.61.2", optional = true, features = ["Wdk_Foundation", "Wdk_Graphics_Direct3D", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 # D3D12/DXGI for the presenter only (runtime::present::d3d12); all D3DKMT code stays on windows-sys.
 windows = { version = "=0.62.2", optional = true, default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_DirectComposition"] }

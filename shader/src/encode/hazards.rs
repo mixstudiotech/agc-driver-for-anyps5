@@ -17,10 +17,33 @@
 //! at 0 (wait). `lds_param_load` always encodes `wait_vdst` 0, the safe value of
 //! `fixLdsDirectVALUHazard`.
 //!
-//! Searches walk backward from an instruction through predecessor blocks like LLVM's
-//! `getWaitStatesSince` and `hasHazard`, seeing the fixes already inserted before it.
+//! The permlane, transcendental-use and lane-mask rules are carried forward, as ACO carries them
+//! in `NOP_ctx_gfx11` (`aco_insert_NOPs.cpp`): [`Pending`] holds what a later instruction could
+//! collide with, a block starts from the join of its predecessors' ends, and those entry states
+//! are iterated to a fixpoint before any fix goes in. The state covers every path, however far
+//! back the hazard starts, for one walk of a block per change of its entry state. LLVM searches
+//! backward for these, and one of Yotei's programs, whose 346,863 instructions are all entries
+//! of its computed jumps, spent 13 to 16 s in those searches (B109).
+//!
+//! The two other rules search backward from an instruction through predecessor blocks, like
+//! LLVM's `getWaitStatesSince` and `hasHazard` and ACO's search for
+//! `VALUPartialForwardingHazard`, seeing the fixes already inserted before it. A path longer than
+//! [`SEARCH_INSTRUCTIONS`] instructions or [`SEARCH_BLOCKS`] blocks counts as a hazard, as in
+//! ACO ("Exit to limit compile times and set hazard_found=true to be safe"): every fix is a wait.
+//! The forward state does not see the partial-forwarding waits these put in: the walk that
+//! computes the entry states cannot know them, and only a walk identical to it may put fixes in.
+//! A transcendental-use wait right after one is not repeated.
+
+/// The instructions and blocks one path of a backward search walks before it assumes the hazard.
+const SEARCH_INSTRUCTIONS: usize = 256;
+const SEARCH_BLOCKS: usize = 32;
+
+/// `fixVALUTransUseHazard`'s window: a read with more VALUs or transcendentals in between is safe.
+const TRANS_USE_MAX_VALUS: u8 = 5;
+const TRANS_USE_MAX_TRANS: u8 = 1;
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 
 use crate::ir::opcodes::flag;
 use crate::ir::{
@@ -80,12 +103,18 @@ pub fn insert(program: &mut LoweredProgram) {
         .iter_mut()
         .map(|b| std::mem::take(&mut b.instructions))
         .collect();
+    let entries = Pending::entries(&rules, &blocks, &succ);
     let visits = Visits::new(blocks.len());
-    for id in 0..blocks.len() {
+    for (id, mut pending) in entries.into_iter().enumerate() {
         let mut at = 0;
         while at < blocks[id].len() {
-            let inst = blocks[id][at].clone();
-            for rule in BEFORE {
+            // `GCNHazardRecognizer::fixHazards` order; each rule sees the fixes before it.
+            let forward = pending.walk(&rules, &blocks[id][at]);
+            if let Some(mov) = forward.permlane {
+                blocks[id].insert(at, mov);
+                at += 1;
+            }
+            for rule in SEARCHED {
                 let view = View {
                     blocks: &blocks,
                     preds: &preds,
@@ -93,22 +122,22 @@ pub fn insert(program: &mut LoweredProgram) {
                     at,
                     visits: &visits,
                 };
-                if let Some(fix) = rule(&rules, &view, &inst) {
+                if let Some(fix) = rule(&rules, &view, &blocks[id][at]) {
                     blocks[id].insert(at, fix);
                     at += 1;
                 }
             }
-            let view = View {
-                blocks: &blocks,
-                preds: &preds,
-                block: id,
-                at,
-                visits: &visits,
-            };
-            let after = rules.mask_write_fix(&view, &inst);
+            if let Some(wait) = forward.trans_use {
+                let waited = at > 0 && depctr_of(&blocks[id][at - 1]) == depctr_of(&wait);
+                if !waited {
+                    blocks[id].insert(at, wait);
+                    at += 1;
+                }
+            }
             at += 1;
-            if let Some(fix) = after {
-                blocks[id].insert(at, fix);
+            if let Some(wait) = forward.mask_write {
+                blocks[id].insert(at, wait);
+                at += 1;
             }
         }
     }
@@ -122,14 +151,165 @@ pub fn insert(program: &mut LoweredProgram) {
 
 type Rule = fn(&Rules, &View, &Instruction) -> Option<Instruction>;
 
-/// The rules that insert a fix before the instruction, in `GCNHazardRecognizer::fixHazards`
-/// order; each sees the fixes of the rules before it.
-const BEFORE: [Rule; 4] = [
-    Rules::vcmpx_permlane_fix,
-    Rules::lds_direct_vmem_fix,
-    Rules::partial_forwarding_fix,
-    Rules::trans_use_fix,
-];
+/// The rules that search backward, in `GCNHazardRecognizer::fixHazards` order; both put their
+/// fix before the instruction.
+const SEARCHED: [Rule; 2] = [Rules::lds_direct_vmem_fix, Rules::partial_forwarding_fix];
+
+/// What the forward rules carry from one instruction to the next: ACO's `NOP_ctx_gfx11`
+/// fields for them, with LLVM's definitions of what starts and ends each hazard.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Pending {
+    /// `fixVcmpxPermlaneHazards`: a `v_cmpx` with no VALU other than `v_nop` since.
+    vcmpx: bool,
+    /// `fixVALUMaskWriteHazard`: SGPRs read as a lane mask, with no VALU reading an SGPR or a
+    /// literal and no `sa_sdst(0)` wait since.
+    lane_masks: u128,
+    /// `fixVALUTransUseHazard`: VGPRs transcendentals wrote, by the VALUs and transcendentals
+    /// since, sorted by those counts with one entry per pair.
+    trans: Vec<TransWrite>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TransWrite {
+    valus: u8,
+    trans: u8,
+    vgprs: [u128; 2],
+}
+
+/// The fixes the forward rules put around one instruction.
+struct Forward {
+    permlane: Option<Instruction>,
+    trans_use: Option<Instruction>,
+    /// Goes after the instruction.
+    mask_write: Option<Instruction>,
+}
+
+impl Pending {
+    /// The state at each block's entry: the join of its predecessors' states at their ends,
+    /// iterated to a fixpoint. Blocks are walked as [`insert`] walks them, the forward fixes
+    /// included, so a fix can leave a block's end with less than a smaller entry state would.
+    /// Entry states only grow, which ends the iteration all the same, and the fixes then go in
+    /// along exactly these walks.
+    fn entries(rules: &Rules, blocks: &[Vec<Instruction>], succ: &[Vec<usize>]) -> Vec<Self> {
+        let mut entries = vec![Self::default(); blocks.len()];
+        if !blocks.iter().flatten().any(|i| rules.starts_pending(i)) {
+            return entries;
+        }
+        let mut queued = vec![true; blocks.len()];
+        let mut queue: VecDeque<usize> = (0..blocks.len()).collect();
+        while let Some(id) = queue.pop_front() {
+            queued[id] = false;
+            let mut state = entries[id].clone();
+            for inst in &blocks[id] {
+                state.walk(rules, inst);
+            }
+            for &next in &succ[id] {
+                if entries[next].join(&state) && !queued[next] {
+                    queued[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+        entries
+    }
+
+    /// Adds what `other` holds; whether anything was new.
+    fn join(&mut self, other: &Self) -> bool {
+        let before = (self.vcmpx, self.lane_masks);
+        self.vcmpx |= other.vcmpx;
+        self.lane_masks |= other.lane_masks;
+        let mut grew = before != (self.vcmpx, self.lane_masks);
+        for &write in &other.trans {
+            grew |= self.add_trans(write);
+        }
+        grew
+    }
+
+    /// Merges `write` into the entry with its counts; whether it added a VGPR.
+    fn add_trans(&mut self, write: TransWrite) -> bool {
+        let key = |w: &TransWrite| (w.valus, w.trans);
+        match self.trans.binary_search_by_key(&key(&write), key) {
+            Ok(i) => {
+                let old = self.trans[i].vgprs;
+                let merged = [old[0] | write.vgprs[0], old[1] | write.vgprs[1]];
+                self.trans[i].vgprs = merged;
+                merged != old
+            }
+            Err(i) => {
+                self.trans.insert(i, write);
+                true
+            }
+        }
+    }
+
+    /// Walks `inst` and the fixes the forward rules put around it.
+    fn walk(&mut self, rules: &Rules, inst: &Instruction) -> Forward {
+        let permlane = rules.vcmpx_permlane_fix(self, inst);
+        if let Some(mov) = &permlane {
+            self.step(rules, mov);
+        }
+        let trans_use = rules.trans_use_fix(self, inst);
+        if let Some(wait) = &trans_use {
+            self.step(rules, wait);
+        }
+        let mask_write = rules.mask_write_fix(self, inst);
+        self.step(rules, inst);
+        if let Some(wait) = &mask_write {
+            self.step(rules, wait);
+        }
+        Forward {
+            permlane,
+            trans_use,
+            mask_write,
+        }
+    }
+
+    /// `inst`'s own effect. Where LLVM's search back from a reader finds a hazard at an
+    /// instruction that would also end it, the hazard wins: a `v_cmpx` is a VALU, and a VALU's
+    /// own lane mask stays after the SGPR read that ends the others.
+    fn step(&mut self, rules: &Rules, inst: &Instruction) {
+        let valu = is_valu(inst);
+        if is_vcmpx(inst) {
+            self.vcmpx = true;
+        } else if valu && !is_vnop(inst) {
+            self.vcmpx = false;
+        }
+        if rules.checks_trans_use() {
+            let waits = is_vmem(inst)
+                || is_ds(inst)
+                || inst.family == F::Exp
+                || depctr_of(inst) == Some(DEPCTR_VA_VDST_0);
+            if waits {
+                self.trans.clear();
+            } else if valu {
+                let trans = u8::from(inst.has_flag(flag::TRANS));
+                self.trans.retain_mut(|w| {
+                    w.valus += 1;
+                    w.trans += trans;
+                    w.valus <= TRANS_USE_MAX_VALUS && w.trans <= TRANS_USE_MAX_TRANS
+                });
+                let vgprs = vgpr_defs(inst);
+                if trans == 1 && vgprs != [0; 2] {
+                    let write = TransWrite {
+                        valus: 0,
+                        trans: 0,
+                        vgprs,
+                    };
+                    self.add_trans(write);
+                }
+            }
+        }
+        if rules.checks_mask_writes() {
+            let sa_sdst = depctr_of(inst).is_some_and(|d| d & 1 == 0);
+            if sa_sdst || (valu && reads_sgpr_or_literal(inst)) {
+                self.lane_masks = 0;
+            }
+            if let Some(mask) = lane_mask_source(inst) {
+                self.lane_masks |= scalar_mask(mask.first, mask.count);
+            }
+        }
+    }
+}
 
 /// The instructions before position `at` of `block`, as the walk has rewritten them so far.
 struct View<'a> {
@@ -203,7 +383,7 @@ impl View<'_> {
         step: &dyn Fn(&mut S, &Instruction) -> Step,
     ) -> bool {
         let generation = self.visits.start();
-        self.walk(self.block, self.at, state, step, generation)
+        self.walk(self.block, self.at, state, step, generation, Path::default())
     }
 
     fn walk<S: Clone>(
@@ -213,6 +393,7 @@ impl View<'_> {
         mut state: S,
         step: &dyn Fn(&mut S, &Instruction) -> Step,
         generation: u32,
+        mut path: Path,
     ) -> bool {
         for inst in self.blocks[block][..end].iter().rev() {
             match step(&mut state, inst) {
@@ -220,6 +401,14 @@ impl View<'_> {
                 Step::Expired => return false,
                 Step::Continue => {}
             }
+            path.instructions += 1;
+            if path.instructions > SEARCH_INSTRUCTIONS {
+                return true;
+            }
+        }
+        path.blocks += 1;
+        if path.blocks > SEARCH_BLOCKS {
+            return true;
         }
         self.preds[block].iter().any(|&pred| {
             self.visits.first(pred, generation)
@@ -229,9 +418,17 @@ impl View<'_> {
                     state.clone(),
                     step,
                     generation,
+                    path,
                 )
         })
     }
+}
+
+/// How far one path of a search has walked.
+#[derive(Clone, Copy, Default)]
+struct Path {
+    instructions: usize,
+    blocks: usize,
 }
 
 struct Rules {
@@ -243,7 +440,7 @@ impl Rules {
     /// `fixVcmpxPermlaneHazards` (every gfx11+): a `v_cmpx` writing EXEC before
     /// `v_permlane*16` with no VALU other than `v_nop` in between. The fix is a VALU that the
     /// SQ keeps: `v_mov_b32` of the permlane's own source onto itself.
-    fn vcmpx_permlane_fix(&self, view: &View, inst: &Instruction) -> Option<Instruction> {
+    fn vcmpx_permlane_fix(&self, pending: &Pending, inst: &Instruction) -> Option<Instruction> {
         let Fields::Vop3(v) = inst.fields else {
             return None;
         };
@@ -251,8 +448,7 @@ impl Rules {
             inst.opcode,
             VOP3_GFX11_PERMLANE16_B32 | VOP3_GFX11_PERMLANEX16_B32
         );
-        let expired = |i: &Instruction| is_valu(i) && !is_vnop(i);
-        if !permlane || !v.src[0].is_vgpr() || !view.hazard_before(&is_vcmpx, &expired) {
+        if !permlane || !v.src[0].is_vgpr() || !pending.vcmpx {
             return None;
         }
         let fields = Fields::Vop1 {
@@ -273,15 +469,43 @@ impl Rules {
             .then(|| depctr(inst, DEPCTR_VA_VDST_0))
     }
 
-    fn trans_use_fix(&self, view: &View, inst: &Instruction) -> Option<Instruction> {
-        (self.target == TargetIsa::Gfx11 && trans_use_hazard(view, inst))
-            .then(|| depctr(inst, DEPCTR_VA_VDST_0))
+    /// `fixVALUTransUseHazard` (gfx11.0): a VALU reading a transcendental's result with at
+    /// most five VALUs, one of them transcendental, in between, and no VMEM, DS, export or
+    /// `va_vdst(0)` wait.
+    fn trans_use_fix(&self, pending: &Pending, inst: &Instruction) -> Option<Instruction> {
+        if pending.trans.is_empty() || !is_valu(inst) {
+            return None;
+        }
+        let sources = vgpr_uses(inst);
+        let read = pending.trans.iter().any(|w| overlaps(w.vgprs, sources));
+        read.then(|| depctr(inst, DEPCTR_VA_VDST_0))
     }
 
-    /// The `fixVALUMaskWriteHazard` wait goes after the SALU write.
-    fn mask_write_fix(&self, view: &View, inst: &Instruction) -> Option<Instruction> {
-        (self.target.is_gfx11() && self.wave64 && mask_write_hazard(view, inst))
-            .then(|| depctr(inst, DEPCTR_SA_SDST_0))
+    /// `fixVALUMaskWriteHazard` (gfx11 wave64): an SALU writing an SGPR that a VALU read as its
+    /// lane mask (`v_cndmask`, carry-in adds and subtracts, `v_div_fmas`). The wait goes after
+    /// the write.
+    fn mask_write_fix(&self, pending: &Pending, inst: &Instruction) -> Option<Instruction> {
+        if pending.lane_masks == 0 {
+            return None;
+        }
+        let written = salu_destination(inst)?;
+        let hazard = pending.lane_masks & scalar_mask(written.first, written.count) != 0;
+        hazard.then(|| depctr(inst, DEPCTR_SA_SDST_0))
+    }
+
+    fn checks_trans_use(&self) -> bool {
+        self.target == TargetIsa::Gfx11
+    }
+
+    fn checks_mask_writes(&self) -> bool {
+        self.target.is_gfx11() && self.wave64
+    }
+
+    /// Whether `inst` leaves something a forward rule can find later.
+    fn starts_pending(&self, inst: &Instruction) -> bool {
+        is_vcmpx(inst)
+            || (self.checks_trans_use() && inst.has_flag(flag::TRANS))
+            || (self.checks_mask_writes() && lane_mask_source(inst).is_some())
     }
 }
 
@@ -307,41 +531,6 @@ fn lds_direct_vmem_hazard(view: &View, inst: &Instruction) -> bool {
             || i.family == F::Exp
             || is_waitcnt_zero(i)
             || depctr_of(i).is_some_and(|d| d & 0x1c == 0)
-    })
-}
-
-/// `fixVALUTransUseHazard` (gfx11.0): a VALU reading a transcendental's result with at most
-/// five VALUs, one of them transcendental, in between.
-fn trans_use_hazard(view: &View, inst: &Instruction) -> bool {
-    if !is_valu(inst) {
-        return false;
-    }
-    let sources = vgpr_uses(inst);
-    if sources == [0; 2] {
-        return false;
-    }
-    #[derive(Clone, Copy)]
-    struct Window {
-        valus: u32,
-        trans: u32,
-    }
-    view.search_before(Window { valus: 0, trans: 0 }, &|w, i| {
-        if w.valus > 5 || w.trans > 1 {
-            return Step::Expired;
-        }
-        if is_vmem(i) || is_ds(i) || i.family == F::Exp || depctr_of(i) == Some(DEPCTR_VA_VDST_0) {
-            return Step::Expired;
-        }
-        if i.has_flag(flag::TRANS) && overlaps(vgpr_defs(i), sources) {
-            return Step::Found;
-        }
-        if is_valu(i) {
-            w.valus += 1;
-        }
-        if i.has_flag(flag::TRANS) {
-            w.trans += 1;
-        }
-        Step::Continue
     })
 }
 
@@ -450,19 +639,6 @@ fn partial_forwarding_hazard(view: &View, inst: &Instruction) -> bool {
         }
         Step::Found
     }
-}
-
-/// `fixVALUMaskWriteHazard` (gfx11 wave64): an SALU writing an SGPR that an earlier VALU read
-/// as its lane mask (`v_cndmask`, carry-in adds and subtracts, `v_div_fmas`).
-fn mask_write_hazard(view: &View, inst: &Instruction) -> bool {
-    let Some(written) = salu_destination(inst) else {
-        return false;
-    };
-    let mask_read =
-        move |i: &Instruction| lane_mask_source(i).is_some_and(|m| ranges_overlap(m, written));
-    view.hazard_before(&mask_read, &|i: &Instruction| {
-        depctr_of(i).is_some_and(|d| d & 1 == 0) || (is_valu(i) && reads_sgpr_or_literal(i))
-    })
 }
 
 /// `fixRequiredExportPriority` (gfx11.5 graphics): runs at normal priority 2 from the entry,
@@ -644,7 +820,10 @@ impl SgprState {
             return DEPCTR_NONE;
         }
         let mut wait = DEPCTR_NONE;
-        if is_call_or_return(inst) {
+        // A subroutine of the translation is part of this walk; what a guest call or return
+        // leads to is not.
+        let leaves = is_call_or_return(inst) && !inst.is_host_call() && !inst.is_host_return();
+        if leaves {
             if self.vcc & VCC_VALU != 0 {
                 wait &= DEPCTR_VA_VCC_0;
             }
@@ -669,7 +848,7 @@ impl SgprState {
         if wait & 0x0e00 == 0 {
             self.valu = 0;
         }
-        if is_call(inst) {
+        if is_call(inst) && leaves {
             self.tracked = u64::MAX;
         }
         for range in sgpr_operands(&inst.defs(wave64)) {

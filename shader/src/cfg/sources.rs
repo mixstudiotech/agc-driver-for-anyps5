@@ -3,14 +3,14 @@
 //! offsets starting from user data ([`DescriptorTable`]), or cannot be followed.
 //!
 //! A forward dataflow over the scalar registers follows copies (`s_mov_b32`, `s_mov_b64`),
-//! constants, 64-bit pointer arithmetic with constants (`s_add_u32` + `s_addc_u32`,
+//! constants (including guest `s_getpc_b64`), 64-bit pointer arithmetic with constants (`s_add_u32` + `s_addc_u32`,
 //! `s_sub_u32` + `s_subb_u32`) and scalar loads, through a pointer (`s_load_dword*`) or a V#
 //! (`s_buffer_load_dword*`). Paths join by agreement: a register whose incoming values differ
 //! is unknown. Computed jumps add the edges `cfg::computed` found: returns reach the code after
 //! every call, and jumps out of the program reach every linked region, so a linked fetch
 //! subroutine sees its caller's registers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 use crate::ir::memops::{self, img};
@@ -27,6 +27,7 @@ const SGPRS: usize = 106;
 const MAX_LINKS: usize = 16;
 const SOP1_MOV_B32: u16 = 0x03;
 const SOP1_MOV_B64: u16 = 0x04;
+const SOP1_GETPC_B64: u16 = 0x1f;
 const SOP2_ADD_U32: u16 = 0x00;
 const SOP2_SUB_U32: u16 = 0x01;
 const SOP2_ADDC_U32: u16 = 0x04;
@@ -48,6 +49,8 @@ enum Val {
     Unset,
     Unknown,
     Const(u32),
+    /// An exact constant derived from a guest PC, retained only through exact arithmetic.
+    PcRelative(u32),
     /// A subset of the bits in `mask` can be set; all other bits are zero. This is an
     /// over-approximation of scalar table indices, never a guessed descriptor address.
     Masked(u32),
@@ -72,6 +75,7 @@ enum Origin {
 enum Carry {
     Unset,
     Unknown,
+    Constant { value: bool, pc_relative: bool },
     Pointer {
         origin: Origin,
         dword: u8,
@@ -79,6 +83,14 @@ enum Carry {
         amount: u32,
         subtract: bool,
     },
+}
+
+impl Val {
+    fn constant(self) -> Option<u32> {
+        match self { Self::Const(value) | Self::PcRelative(value) => Some(value), _ => None }
+    }
+
+    fn pc_relative(self) -> bool { matches!(self, Self::PcRelative(_)) }
 }
 
 /// The SGPRs the dataflow tracks: those a descriptor use reads, and everything a tracked
@@ -353,6 +365,12 @@ impl<'s> State<'s> {
 
 /// The low dword of a 64-bit add or subtract.
 fn low_dword(a: Val, b: Val, subtract: bool) -> (Val, Carry) {
+    if let (Some(x), Some(y)) = (a.constant(), b.constant()) {
+        let (value, carry) = if subtract { x.overflowing_sub(y) } else { x.overflowing_add(y) };
+        let pc_relative = a.pc_relative() || b.pc_relative();
+        return (if pc_relative { Val::PcRelative(value) } else { Val::Const(value) },
+            Carry::Constant { value: carry, pc_relative });
+    }
     match (a, b) {
         (Val::Unset, _) | (_, Val::Unset) => (Val::Unset, Carry::Unset),
         (Val::Word { origin, dword, add }, Val::Const(amount))
@@ -395,6 +413,12 @@ fn low_dword(a: Val, b: Val, subtract: bool) -> (Val, Carry) {
 
 /// The high dword of a 64-bit add or subtract, given the low dword's carry in SCC.
 fn high_dword(a: Val, b: Val, carry: Carry, subtract: bool) -> Val {
+    if let (Some(x), Some(y), Carry::Constant { value, pc_relative }) = (a.constant(), b.constant(), carry) {
+        let result = if subtract { x.wrapping_sub(y).wrapping_sub(u32::from(value)) }
+            else { x.wrapping_add(y).wrapping_add(u32::from(value)) };
+        return if pc_relative || a.pc_relative() || b.pc_relative() { Val::PcRelative(result) }
+            else { Val::Const(result) };
+    }
     let word_and_high = match (a, b) {
         (Val::Word { origin, dword, add }, Val::Const(h)) => Some((origin, dword, add, h)),
         (Val::Const(h), Val::Word { origin, dword, add }) if !subtract => {
@@ -435,7 +459,7 @@ fn high_dword(a: Val, b: Val, carry: Carry, subtract: bool) -> Val {
 }
 
 /// A table load as the dataflow knows it: [`DescriptorTable`] with `offset` the load's.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct Table {
     root: u8,
     root_form: AddressForm,
@@ -444,23 +468,25 @@ struct Table {
     offset_mask: u32,
 }
 
-struct Analysis {
+struct Analysis<'a> {
+    layout: &'a crate::ir::CodeLayout,
     /// Every distinct load the dataflow has seen; equal loads share an index, so their values
     /// compare equal across paths.
     tables: Vec<Table>,
+    /// Each table's index in `tables`.
+    index: HashMap<Table, usize>,
     /// The input SGPRs that hold user data.
     user: Range<u16>,
 }
 
-impl Analysis {
+impl Analysis<'_> {
     fn intern(&mut self, table: Table) -> usize {
-        match self.tables.iter().position(|t| *t == table) {
-            Some(index) => index,
-            None => {
-                self.tables.push(table);
-                self.tables.len() - 1
-            }
+        if let Some(&index) = self.index.get(&table) {
+            return index;
         }
+        self.tables.push(table.clone());
+        self.index.insert(table, self.tables.len() - 1);
+        self.tables.len() - 1
     }
 
     fn is_user(&self, first: u16, count: u16) -> bool {
@@ -555,9 +581,14 @@ impl Analysis {
             || inst.family == F::Sopp
             || matches!(
                 (inst.family, inst.opcode),
-                (F::Sop1, SOP1_MOV_B32 | SOP1_MOV_B64) | (F::Sopk, SOPK_MOVK_I32)
+                (F::Sop1, SOP1_MOV_B32 | SOP1_MOV_B64 | SOP1_GETPC_B64) | (F::Sopk, SOPK_MOVK_I32)
             );
         match (&inst.fields, inst.family, inst.opcode) {
+            (Fields::Sop1 { sdst: Operand::Sgpr(first), .. }, F::Sop1, SOP1_GETPC_B64) => {
+                let address = self.layout.base.map(|_| self.layout.guest_address(inst.pc + 4));
+                state.write_reg(u16::from(*first), address.map_or(Val::Unknown, |a| Val::PcRelative(a as u32)));
+                state.write_reg(u16::from(*first) + 1, address.map_or(Val::Unknown, |a| Val::PcRelative((a >> 32) as u32)));
+            }
             (Fields::Sop1 { sdst, src0 }, F::Sop1, SOP1_MOV_B32) => {
                 let value = state.read(*src0);
                 state.write(*sdst, value);
@@ -652,6 +683,11 @@ impl Analysis {
     /// Where the descriptor in `s[first..first + count]` came from.
     fn source(&self, state: &State, first: u8, count: u8) -> DescriptorSource {
         let first = u16::from(first);
+        if state.reg(first).pc_relative() {
+            if let Some(words) = (0..u16::from(count)).map(|k| state.reg(first + k).constant()).collect::<Option<Vec<_>>>() {
+                return DescriptorSource::Inline { words };
+            }
+        }
         let Val::Word {
             origin,
             dword,
@@ -661,12 +697,17 @@ impl Analysis {
             return DescriptorSource::Dynamic;
         };
         let whole = (1..count).all(|k| {
-            state.reg(first + u16::from(k))
-                == Val::Word {
-                    origin,
-                    dword: dword.wrapping_add(k),
-                    add: 0,
-                }
+            let value = state.reg(first + u16::from(k));
+            if value == (Val::Word { origin, dword: dword.wrapping_add(k), add: 0 }) { return true; }
+            // A descriptor can straddle separately loaded scalar ranges, then be assembled
+            // with moves. Equal fixed table addresses are a proof of contiguous provenance;
+            // distinct masked indices do not provide that proof.
+            let (Origin::Load(index), Val::Word { origin: Origin::Load(other), dword: word, add: 0 }) = (origin, value) else { return false; };
+            let (table, next) = (&self.tables[index], &self.tables[other]);
+            table.offset_mask == 0 && next.offset_mask == 0 && table.root == next.root
+                && table.root_form == next.root_form && table.links == next.links
+                && table.offset.wrapping_add(4 * (i64::from(dword) + i64::from(k)))
+                    == next.offset.wrapping_add(4 * i64::from(word))
         });
         match origin {
             _ if !whole => DescriptorSource::Dynamic,
@@ -945,7 +986,7 @@ fn buffer_fill(ir: &ShaderIr, wave64: bool, user: &Range<u16>, group_x: Option<u
                 {
                     return None;
                 }
-                fill = Some(BufferFill { buffer: b.srsrc, value: first });
+                fill = Some(BufferFill { buffer: b.srsrc, value: first, group: group_x });
                 Holds::Other
             }
             // Any other access to memory, and the program is more than a fill.
@@ -984,30 +1025,41 @@ pub fn descriptor_uses(ir: &ShaderIr, wave64: bool, user: Range<u16>, group_x: O
     let (successors, open) = successors(ir);
     let fill = buffer_fill(ir, wave64, &user, group_x);
     let mut analysis = Analysis {
+        layout: &ir.layout,
         tables: Vec::new(),
+        index: HashMap::new(),
         user,
     };
     let mut entry = vec![State::unset(&slots); ir.blocks.len()];
     entry[0] = State::entry(&slots);
-    // Open jumps may reach every block: all blocks join `opened`, what the open jumps leave.
-    let mut opened = State::unset(&slots);
+    // Open jumps may reach every block: all blocks join `opened`, what the open jumps leave. It
+    // collects in `left` and goes to every block once the others have settled, not each time an
+    // open jump runs: a program whose every instruction is a jump target (346,863 blocks) went
+    // over all its blocks for each change (B109). The fixpoint is the same.
+    let (mut opened, mut left) = (State::unset(&slots), State::unset(&slots));
     let mut state = State::unset(&slots);
     let mut work = BTreeSet::from([0usize]);
-    while let Some(id) = work.pop_first() {
-        state.copy_from(&entry[id]);
-        for inst in &ir.instructions[ir.blocks[id].instructions()] {
-            analysis.step(&mut state, inst, wave64);
-        }
-        for &next in &successors[id] {
-            if entry[next].join(&state) {
-                work.insert(next);
+    loop {
+        while let Some(id) = work.pop_first() {
+            state.copy_from(&entry[id]);
+            for inst in &ir.instructions[ir.blocks[id].instructions()] {
+                analysis.step(&mut state, inst, wave64);
             }
-        }
-        if open[id] && opened.join(&state) {
-            for (next, incoming) in entry.iter_mut().enumerate() {
-                if incoming.join(&opened) {
+            for &next in &successors[id] {
+                if entry[next].join(&state) {
                     work.insert(next);
                 }
+            }
+            if open[id] {
+                left.join(&state);
+            }
+        }
+        if !opened.join(&left) {
+            break;
+        }
+        for (next, incoming) in entry.iter_mut().enumerate() {
+            if incoming.join(&opened) {
+                work.insert(next);
             }
         }
     }

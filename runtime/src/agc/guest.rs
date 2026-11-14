@@ -1,4 +1,4 @@
-//! Guest memory as the Agc modules see it (decisions D15): AnyPS5 maps guest memory at the same
+//! Guest memory as the Agc modules see it: AnyPS5 maps guest memory at the same
 //! virtual addresses in this process, so the front end and its targets read what the title
 //! passes them in place, as the console library does.
 
@@ -6,18 +6,13 @@ use crate::{Error, Result};
 
 /// Guest memory read in place.
 pub trait GuestMemoryReader {
+    /// `count` dwords at `address`, all of them or an error.
     fn read_words(&self, address: u64, count: usize) -> Result<Vec<u32>>;
 
-    /// Fills `out` with the words at `address`, without allocating where the reader can.
-    fn read_into(&self, address: u64, out: &mut [u32]) -> Result<()> {
-        out.copy_from_slice(&self.read_words(address, out.len())?);
-        Ok(())
-    }
-
-    /// Optional host inspection of a shader descriptor, whose branch may never execute.
-    /// Unlike ordinary guest reads, an unbound or inaccessible address must not fault.
-    fn probe_into(&self, _address: u64, _out: &mut [u32]) -> Result<()> {
-        Err(Error::unsupported("optional guest memory inspection is unavailable"))
+    /// Up to `count` dwords at `address`: those mapped readable from it on, at least one. A
+    /// reader that does not know what is mapped reads them all.
+    fn read_up_to(&self, address: u64, count: usize) -> Result<Vec<u32>> {
+        self.read_words(address, count)
     }
 }
 
@@ -38,35 +33,29 @@ impl ProcessMemory {
 
 impl GuestMemoryReader for ProcessMemory {
     fn read_words(&self, address: u64, count: usize) -> Result<Vec<u32>> {
-        Self::check(address, count)?;
-        // SAFETY: the title passed this address to an Agc function, which reads it in place on
-        // the console too; AnyPS5 maps guest memory at the same address in this process.
-        Ok(unsafe { std::slice::from_raw_parts(address as *const u32, count) }.to_vec())
-    }
-
-    fn read_into(&self, address: u64, out: &mut [u32]) -> Result<()> {
-        Self::check(address, out.len())?;
-        // SAFETY: as in `read_words`; `out` is the caller's own memory.
-        unsafe { std::ptr::copy_nonoverlapping(address as *const u32, out.as_mut_ptr(), out.len()) };
-        Ok(())
-    }
-
-    #[cfg(all(feature = "wddm", target_os = "windows"))]
-    fn probe_into(&self, address: u64, out: &mut [u32]) -> Result<()> {
-        use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
-        Self::check(address, out.len())?;
-        let bytes = std::mem::size_of_val(out);
-        let mut copied = 0;
-        // SAFETY: the OS validates the source; `out` has room for `bytes` and remains live.
-        // A failed or partial copy is never consumed as a descriptor.
-        let read = unsafe { ReadProcessMemory(GetCurrentProcess(), address as *const _, out.as_mut_ptr().cast(), bytes, &mut copied) };
-        if read == 0 || copied != bytes {
-            return Err(Error::invalid(format!("optional guest read of {bytes} bytes at 0x{address:x} is not readable")));
+        let words = self.read_up_to(address, count)?;
+        if words.len() != count {
+            return Err(Error::invalid(format!("guest read of {count} dwords at 0x{address:x}: {} of them are mapped", words.len())));
         }
-        Ok(())
+        Ok(words)
+    }
+
+    /// Only what is mapped readable once the device is open: a title may place a program at the
+    /// end of its mapping, and the console's GPU reads no further than the program, where a read
+    /// window past it would leave the mapping (GTA V, 2026-11-27: an access violation).
+    fn read_up_to(&self, address: u64, count: usize) -> Result<Vec<u32>> {
+        Self::check(address, count)?;
+        let bytes = count as u64 * 4;
+        let readable = match crate::agc::driver::Driver::get().started() {
+            Some(host) => crate::agc::driver::memory::GuestAccess::new(host.arena.clone()).readable_bytes(address, bytes),
+            None => bytes,
+        };
+        if readable < 4 {
+            return Err(Error::invalid(format!("guest read of {count} dwords at 0x{address:x}: not mapped")));
+        }
+        // SAFETY: the title passed this address to an Agc function, which reads it in place on
+        // the console too; AnyPS5 maps guest memory at the same address in this process, and
+        // these dwords are mapped readable, as just queried.
+        Ok(unsafe { std::slice::from_raw_parts(address as *const u32, (readable / 4) as usize) }.to_vec())
     }
 }
-
-#[cfg(all(test, feature = "wddm", target_os = "windows"))]
-#[path = "../../tests/unit/agc/guest.rs"]
-mod tests;

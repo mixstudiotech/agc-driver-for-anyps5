@@ -98,6 +98,10 @@ global_saddr|cs|32|dc308ff8,04060002,bf8c3f70,bf810000
 global_atomic|cs|32|dcc98000,047d0502,dcc58000,047d0602,bf8c3f70,bf810000
 # flat_load_dword v4, v[2:3] offset:16; flat_store_dword v[2:3], v4; s_waitcnt vmcnt(0) lgkmcnt(0)
 flat|cs|32|dc300010,047d0002,dc700000,007d0402,bf8c0070,bf810000
+# flat_store_dword v[2:3], v4: an address of the PS5's apertures is the LDS or the private segment (wave32)
+flat_store_w32|cs|32|dc700000,007d0402,bf810000
+# flat_store_dword v[2:3], v4 (wave64)
+flat_store_w64|cs|64|dc700000,007d0402,bf810000
 # scratch_load_dword v4, v2, off offset:16; s_waitcnt vmcnt(0)
 scratch_sv|cs|32|dc304010,047d0002,bf8c3f70,bf810000
 # scratch_load_dword v4, off, s6 offset:16; s_waitcnt vmcnt(0)
@@ -255,3 +259,29 @@ ring_gs_amplification|vs|32|938aff03,00040018,8f0b850a,d7650009,000016c1,d765000
 link_fused|cs|32|7e0202ff,00000111,be881f00,80089c08,82098009,f4000284,fa000000,bf8cc07f,4a02020a,be802006,00001000|@100400000:be881f00,8008a808,82098009,f40002c4,fa000000,bf8cc07f,4a02020b,34040082,dc708000,00000102,bf810000,00020000;half=100400000
 link_fused_swappc|cs|32|7e0202ff,00000111,be881f00,80089c08,82098009,f4000284,fa000000,bf8cc07f,4a02020a,befd2106,00001000|@100400000:be881f00,8008a808,82098009,f40002c4,fa000000,bf8cc07f,4a02020b,34040082,dc708000,00000102,bf810000,00020000;half=100400000
 link_fetch|cs|32|7e020285,be9e2102,be9e2102,4a020281,34040082,dc708000,00000102,bf810000|@100400000:16020283,be80201e
+# v_mac_f32_sdwa v1, v2, v3 src0_sel:WORD_1 (SDWA accumulation)
+sdwa_mac|cs|32|3e0206f9,06051602,bf810000
+# v_mac_f32_dpp v1, v2, v3 row_shr:1; v_mac_legacy_f32_dpp v1, v2, v3 quad_perm:[1,0,3,2] bound_ctrl:0
+dpp_mac|cs|32|3e0206fa,ff011102,0c0206fa,ff08b102,bf810000
+# tbuffer_store_format_x v1, v0, s[0:3], s8 format:22 offen: a typed private-segment store
+priv_tbuffer|cs|32|e8b41000,08000100,bf810000
+# Scratch setup, then overwrite its scalar temporary with a user pointer before a scalar
+# load and unrelated external call. A call is not an arbitrary instruction entry.
+priv_call_reuse|cs|64|800c8408,b98cf814,be8c0400,f4000006,fa000000,bf8cc07f,be942102,bf810000
+# s_mov_b32 m0, s2; v_interp_p1_f32_e64 v4, attr0.x, |v2| clamp mul:2
+interp_abs_omod|ps|32|befc0302,d6008204,08020400,bf810000
+# image_atomic_fcmpswap v[4:5], v2, s[8:15] dmask:0x3 dim:1D glc; s_waitcnt vmcnt(0)
+image_fcmpswap|cs|32|f0742300,00020402,bf8c3f70,bf810000
+# image_sample_c_cd_o v[4:7], v[2:9], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D; s_waitcnt vmcnt(0): the NSA tuple packs the derivative copies
+sample_c_cd_o_tail|ps|32|f1b80f08,00820402,bf8c3f70,bf810000
+# buffer_atomic_fcmpswap v[4:5], v2, s[8:11], 0 offen glc; s_waitcnt vmcnt(0)
+buffer_fcmpswap|cs|32|e0f85000,80020402,bf8c3f70,bf810000
+# buffer_atomic_fcmpswap_x2 v[4:7], v2, s[8:11], 0 offen glc; s_waitcnt vmcnt(0)
+buffer_fcmpswap_x2|cs|32|e1785000,80020402,bf8c3f70,bf810000
+# buffer_atomic_fmin_x2 v[4:5], v2, s[8:11], 0 offen glc; buffer_atomic_fmax_x2 v[4:5], v2, s[8:11], s3 idxen offset:16; s_waitcnt vmcnt(0)
+buffer_fmin_fmax_x2|cs|64|e17c5000,80020402,e1802010,03020402,bf8c3f70,bf810000
+# global_atomic_fcmpswap v8, v[2:3], v[6:7], off glc; global_atomic_fmax_x2 v[8:9], v[2:3], v[6:7], off glc; global_atomic_fcmpswap_x2 v2, v[4:7], s[8:9] offset:-8; s_waitcnt vmcnt(0)
+global_float_atomics|cs|32|dcf98000,087d0602,dd818000,087d0602,dd788ff8,00080402,bf8c3f70,bf810000
+# v_mov_b32 v1, 5; s_swappc_b64 s[30:31], s[2:3] twice; ...: link_fetch's program without the subroutine linked and with a link cell (call_*)
+call_cell|cs|32|7e020285,be9e2102,be9e2102,4a020281,34040082,dc708000,00000102,bf810000
+call_cell_w64|cs|64|7e020285,be9e2102,be9e2102,4a020281,34040082,dc708000,00000102,bf810000

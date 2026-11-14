@@ -9,6 +9,10 @@ mod equations;
 #[path = "tiling_host_equations.rs"]
 mod host_equations;
 
+#[path = "tiling_msaa.rs"]
+mod msaa;
+pub use msaa::MsaaFootprint;
+
 pub const SW_LINEAR: u32 = 0;
 pub const SW_256B_S: u32 = 1;
 pub const SW_256B_D: u32 = 2;
@@ -71,7 +75,7 @@ const THICK_64KB_LOG2: [[u32; 3]; 5] = [[6, 5, 5], [5, 5, 5], [5, 5, 4], [5, 4, 
 const THICK_MICRO_BLOCK: [[u32; 2]; 5] = [[8, 4], [4, 4], [4, 4], [4, 2], [2, 2]];
 
 /// Describes one guest surface allocation.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct SurfaceDesc {
     /// gfx10 SW_MODE (CB_COLORn_ATTRIB3.COLOR_SW_MODE, DB_Z_INFO.SW_MODE, T# SW_MODE).
     pub swizzle_mode: u32,
@@ -86,6 +90,9 @@ pub struct SurfaceDesc {
     pub mip_levels: u32,
     /// Bytes per element (texel, or compressed block).
     pub bytes_per_element: u32,
+    /// Stored fragments per pixel (0 or 1: single sample). This is a separate address
+    /// dimension, not a larger texel format. CPU element addressing is single-sample only.
+    pub fragments: u32,
     /// Row pitch in elements of single-level linear surfaces (0: derived from the width).
     pub pitch_elements: u32,
     /// True for volume (3D) surfaces.
@@ -196,6 +203,28 @@ impl SurfaceLayout {
         Self::with_addressing(desc, Addressing::Guest)
     }
 
+    /// Whether `other` puts every element of every level and slice at the same byte as this
+    /// layout, whatever their modes are called: a surface written in one is read right in the
+    /// other.
+    pub fn same_addressing(&self, other: &SurfaceLayout) -> bool {
+        self.tiling == other.tiling
+            && self.block_bytes == other.block_bytes
+            && self.block == other.block
+            && self.swizzle == other.swizzle
+            && self.xor == other.xor
+            && self.mips == other.mips
+            && self.slice_stride == other.slice_stride
+            && self.size == other.size
+            && self.desc.bytes_per_element == other.desc.bytes_per_element
+    }
+
+    /// Whether `other` places every level and slice at the same offsets in the same bytes as this
+    /// layout, its elements arranged however inside their blocks: what the host's layout of a
+    /// guest surface needs to live in the guest's memory.
+    pub fn same_placement(&self, other: &SurfaceLayout) -> bool {
+        self.block_bytes == other.block_bytes && self.mips == other.mips && self.slice_stride == other.slice_stride && self.size == other.size
+    }
+
     /// Whether `view` is a window on this layout: whole layers of it starting at `first_layer`,
     /// every element of the view at the byte position it has here. A 2D view of each face of a
     /// cube is one, so the views read and write one host copy.
@@ -226,6 +255,9 @@ impl SurfaceLayout {
     }
 
     pub fn with_addressing(desc: &SurfaceDesc, addressing: Addressing) -> Result<Self> {
+        if desc.fragments > 1 {
+            return Err(Error::unsupported("multisample element addressing needs a sample coordinate"));
+        }
         let mode = desc.swizzle_mode;
         let block_log2 = block_log2(mode).ok_or_else(|| {
             Error::unsupported(format!(
@@ -233,23 +265,6 @@ impl SurfaceLayout {
                 mode_name(mode)
             ))
         })?;
-        // The host must use its own address equations. Same-named 3D S modes are not identical
-        // across the modeled gfx10/16-pipe and gfx11/8-pipe configurations (addrlib oracle).
-        if addressing == Addressing::Host {
-            if mode != SW_LINEAR && host_equations::equation(mode, 2).is_none() {
-                return Err(Error::unsupported(format!(
-                    "swizzle mode {mode} ({}) is not a host-layout mode: host copies use linear, \
-                     D, Z_X or R_X modes",
-                    mode_name(mode)
-                )));
-            }
-            if desc.volume && mode != SW_LINEAR {
-                return Err(Error::unsupported(
-                    "tiled host-layout volumes need the thick gfx11 equations, which are not \
-                     generated",
-                ));
-            }
-        }
         let (depth, layers, levels) = (
             desc.depth.max(1),
             desc.layers.max(1),
@@ -309,6 +324,24 @@ impl SurfaceLayout {
                 mode_name(mode)
             )));
         };
+        // Equations of thick volume tiling are keyed `0x100 | SW_MODE`. The host uses its own:
+        // same-named modes, the volume S modes among them, address differently on the guest's
+        // gfx10/16-pipe and the host's gfx11/8-pipe configurations (addrlib oracle).
+        let key = if tiling == Tiling::Thick {
+            0x100 | mode
+        } else {
+            mode
+        };
+        if addressing == Addressing::Host
+            && tiling != Tiling::Linear
+            && host_equations::equation(key, 2).is_none()
+        {
+            return Err(Error::unsupported(format!(
+                "swizzle mode {mode} ({}) is not a host-layout mode: host copies use linear, D, \
+                 Z_X or R_X modes, and volumes S, S_X or D_X",
+                mode_name(mode)
+            )));
+        }
         if desc.pitch_elements != 0
             && (tiling != Tiling::Linear || levels != 1 || desc.pitch_elements < desc.width)
         {
@@ -357,18 +390,14 @@ impl SurfaceLayout {
                 })
             }
             Tiling::Thin | Tiling::Thick => {
-                let key = if tiling == Tiling::Thick {
-                    0x100 | mode
-                } else {
-                    mode
-                };
                 let equation = match addressing {
-                    Addressing::Host => host_equations::equation(mode, element_log2),
+                    Addressing::Host => host_equations::equation(key, element_log2),
                     Addressing::Guest => equations::equation(key, element_log2),
                 };
                 let equation = equation.ok_or_else(|| {
                     Error::unsupported(format!(
-                        "no swizzle equation for mode {mode} ({}) with {bpe}-byte elements",
+                        "no {}swizzle equation for mode {mode} ({}) with {bpe}-byte elements",
+                        if tiling == Tiling::Thick { "thick " } else { "" },
                         mode_name(mode)
                     ))
                 })?;
@@ -895,3 +924,7 @@ fn mode_name(mode: u32) -> &'static str {
 fn shift_ceil(value: u32, shift: u32) -> u32 {
     ((u64::from(value) + (1u64 << shift) - 1) >> shift) as u32
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/amd/surface/tiling.rs"]
+mod tests;

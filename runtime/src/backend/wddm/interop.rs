@@ -382,12 +382,12 @@ impl Device {
         ))
     }
 
-    /// Makes later submissions on this queue wait until `fence` reaches `value`.
-    pub fn queue_wait(&mut self, fence: &impl QueueFence, value: u64) -> Result<()> {
+    /// Makes later submissions on `queue` wait until `fence` reaches `value`.
+    pub fn queue_wait(&mut self, queue: super::QueueKind, fence: &impl QueueFence, value: u64) -> Result<()> {
         self.session.healthy()?;
         let object = fence.sync_object();
         let wait = D3DKMT_SUBMITWAITFORSYNCOBJECTSTOHWQUEUE {
-            hHwQueue: self.graphics.handle,
+            hHwQueue: self.hw_queue(queue)?.handle,
             ObjectCount: 1,
             ObjectHandleArray: &object,
             FenceValueArray: &value,
@@ -435,13 +435,14 @@ impl Device {
         )
     }
 
-    /// Signals `fence` to `value` once all earlier work on this queue has completed.
-    pub fn queue_signal(&mut self, fence: &impl QueueFence, value: u64) -> Result<()> {
+    /// Signals `fence` to `value` once all earlier work on `queue` has completed.
+    pub fn queue_signal(&mut self, queue: super::QueueKind, fence: &impl QueueFence, value: u64) -> Result<()> {
         self.session.healthy()?;
         let object = fence.sync_object();
+        let handle = self.hw_queue(queue)?.handle;
         let signal = D3DKMT_SUBMITSIGNALSYNCOBJECTSTOHWQUEUE {
             BroadcastHwQueueCount: 1,
-            BroadcastHwQueueArray: &self.graphics.handle,
+            BroadcastHwQueueArray: &handle,
             ObjectCount: 1,
             ObjectHandleArray: &object,
             FenceValueArray: &value,

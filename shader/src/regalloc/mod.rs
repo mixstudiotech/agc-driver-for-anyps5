@@ -21,6 +21,10 @@ pub const RSRC1_WGP_MODE: u32 = 1 << 29;
 pub const RSRC1_MEM_ORDERED: u32 = 1 << 30;
 /// SPI_SHADER_PGM_RSRC1_PS/GS position (bits 29-30 of RSRC1_GS are GS_VGPR_COMP_CNT).
 pub const RSRC1_GRAPHICS_MEM_ORDERED: u32 = 1 << 25;
+/// SPI_SHADER_PGM_RSRC1_HS position.
+const RSRC1_HS_MEM_ORDERED: u32 = 1 << 24;
+/// SPI_SHADER_PGM_RSRC1_GS GS_VGPR_COMP_CNT (bits 30:29).
+const RSRC1_GS_VGPR_COMP_CNT_SHIFT: u32 = 29;
 pub const RSRC2_SCRATCH_EN: u32 = 1;
 pub const RSRC2_USER_SGPR_SHIFT: u32 = 1;
 pub const RSRC2_USER_SGPR_MASK: u32 = 0x1f << RSRC2_USER_SGPR_SHIFT;
@@ -182,7 +186,7 @@ pub fn analyze(ir: &mut ShaderIr, options: CompileOptions, interface: &ShaderInt
     meta.max_vgpr = max_vgpr.map(|v| v as u8);
     meta.sgpr_count = max_sgpr.map_or(0, |v| v + 1);
     meta.vgpr_count = max_vgpr.map_or(0, |v| v + 1);
-    (meta.live_in_scalar, meta.live_in_vector) = live_in(ir, wave64);
+    (meta.live_in_scalar, meta.live_in_vector) = crate::cfg::liveness::Liveness::of(ir, wave64).entry();
     meta.user_sgpr_count = user_sgpr_count(&meta, options, interface);
     let user_data = match options.stage {
         ShaderStage::Vertex => {
@@ -219,50 +223,6 @@ fn record_export(meta: &mut ShaderMetadata, target: u8, en: u8, compr: bool, vm:
         EXP_PARAM_FIRST.. => exports.param_mask |= 1 << (target - EXP_PARAM_FIRST),
         _ => {}
     }
-}
-
-/// The scalar and vector registers live into the program.
-fn live_in(ir: &ShaderIr, wave64: bool) -> (u128, u128) {
-    let file = |range: &RegRange| usize::from(range.file == RegFile::Vector);
-    // Per block and file, the registers read before any write, and those written.
-    let summaries: Vec<[(u128, u128); 2]> = ir
-        .blocks
-        .iter()
-        .map(|block| {
-            let mut summary = [(0u128, 0u128); 2];
-            for inst in &ir.instructions[block.instructions()] {
-                inst.each_use(wave64, |range| {
-                    let (uses, defs) = &mut summary[file(&range)];
-                    *uses |= scalar_mask(range.first, range.count) & !*defs;
-                });
-                inst.each_def(wave64, |range| {
-                    summary[file(&range)].1 |= scalar_mask(range.first, range.count);
-                });
-            }
-            summary
-        })
-        .collect();
-    let mut live_in = vec![[0u128; 2]; ir.blocks.len()];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (id, block) in ir.blocks.iter().enumerate().rev() {
-            for (f, &(uses, defs)) in summaries[id].iter().enumerate() {
-                let live_out = block
-                    .successors
-                    .iter()
-                    .fold(0u128, |acc, &s| acc | live_in[s][f]);
-                let value = uses | (live_out & !defs);
-                if value != live_in[id][f] {
-                    live_in[id][f] = value;
-                    changed = true;
-                }
-            }
-        }
-    }
-    live_in
-        .first()
-        .map_or((0, 0), |&[scalar, vector]| (scalar, vector))
 }
 
 pub fn scalar_mask(first: u16, count: u16) -> u128 {
@@ -335,10 +295,26 @@ const NGG_SYSTEM_SGPRS: u16 = 8;
 /// TG_SIZE, then (gfx10 only) the scratch wave offset. Merged NGG waves have the scratch wave
 /// offset in s5. A pixel wave has `prim_mask` after the user SGPRs, then what gfx10 loads for
 /// primitive-ordered pixel shading, then the scratch wave offset.
+///
+/// gfx12 loads no workgroup IDs into SGPRs (its "architected SGPRs": X in TTMP9, Y and Z in
+/// TTMP7 bits 15:0 and 31:16, the wave's index in TTMP8 bits 29:25; LLVM
+/// `FeatureArchitectedSGPRs`, Mesa `ac_nir_lower_intrinsics_to_args`), so TG_SIZE follows the
+/// user SGPRs directly: the prologue moves TG_SIZE up and writes the IDs where the guest reads
+/// them.
 #[derive(Clone, Copy, Debug, Default)]
 struct SystemSgprs {
+    /// Where the guest reads TG_SIZE; before gfx12 also where the host loads it.
     tg_size: Option<u8>,
+    /// gfx12: where the host loads TG_SIZE, when the guest has it elsewhere.
+    host_tg_size: Option<u8>,
+    /// gfx12: where the guest reads the workgroup IDs X, Y and Z its RSRC2 enables.
+    workgroup_ids: [Option<u8>; 3],
+    /// Before gfx12: where the hardware loads them as the wave starts.
+    entry_workgroup_ids: [Option<u8>; 3],
     scratch_wave_offset: Option<u8>,
+    /// gfx10.3: where the host loads the scratch wave offset when the translation enables a
+    /// TG_SIZE the guest did not (one above the guest's).
+    host_scratch_wave_offset: Option<u8>,
     collision_wave: Option<u8>,
     intrawave_collision: Option<u8>,
 }
@@ -374,28 +350,52 @@ impl SystemSgprs {
                 let collision_wave = after(loads(RSRC2_PS_LOAD_COLLISION_WAVEID));
                 let intrawave_collision = after(loads(RSRC2_PS_LOAD_INTRAWAVE_COLLISION));
                 return Self {
-                    tg_size: None,
                     scratch_wave_offset: after(scratch_en),
                     collision_wave,
                     intrawave_collision,
+                    ..Self::default()
                 };
             }
             ShaderStage::Compute => {}
         }
         let user = meta.user_sgpr_count;
         let rsrc2 = interface.guest_pgm_rsrc2;
-        let tgids = match rsrc2 {
-            Some(r) => ((r >> 7) & 7).count_ones() as u8,
-            None => implied_tgids(meta),
+        let enabled: [bool; 3] = match rsrc2 {
+            Some(r) => std::array::from_fn(|k| r & (RSRC2_TGID_X_EN << k) != 0),
+            None => std::array::from_fn(|k| (k as u8) < implied_tgids(meta)),
         };
+        let tgids = enabled.iter().filter(|&&on| on).count() as u8;
         let guest_tg_size = rsrc2.is_some_and(|r| r & RSRC2_TG_SIZE_EN != 0);
-        let tg_size = (guest_tg_size || meta.uses_wave_id).then_some(user + tgids);
+        let gfx12 = options.target.is_gfx12();
+        // Before gfx12 the wave index comes from TG_SIZE, which the translation enables.
+        let wave_index_tg_size =
+            meta.uses_wave_id && !gfx12 && options.target != TargetIsa::Gfx1013;
+        let tg_size = (guest_tg_size || wave_index_tg_size).then_some(user + tgids);
+        // The enabled IDs in order, from the first SGPR after the user SGPRs.
+        let mut in_order = [None; 3];
+        let enabled_ids = in_order.iter_mut().zip(enabled).filter(|(_, on)| *on);
+        for (sgpr, (id, _)) in (user..).zip(enabled_ids) {
+            *id = Some(sgpr);
+        }
+        let (workgroup_ids, entry_workgroup_ids) = if gfx12 { (in_order, [None; 3]) } else { ([None; 3], in_order) };
         let scratch_wave_offset = rsrc2
             .filter(|r| r & RSRC2_SCRATCH_EN != 0)
             .map(|_| user + tgids + u8::from(guest_tg_size));
+        // gfx10.3 loads the scratch wave offset, behind a TG_SIZE the guest did not ask for.
+        let host_scratch_wave_offset = scratch_wave_offset
+            .filter(|_| options.target == TargetIsa::Gfx103 && wave_index_tg_size && !guest_tg_size)
+            .map(|guest| guest + 1);
         Self {
             tg_size,
+            host_tg_size: if gfx12 {
+                guest_tg_size.then_some(user)
+            } else {
+                tg_size
+            },
+            workgroup_ids,
+            entry_workgroup_ids,
             scratch_wave_offset,
+            host_scratch_wave_offset,
             ..Self::default()
         }
     }
@@ -442,7 +442,12 @@ impl RegisterAllocator {
         // ID), the NGG ring offset and wave index (s5, s3), `prim_mask` (hoisted parameter
         // loads). Its own SGPRs start above them.
         let loaded = match options.stage {
-            ShaderStage::Compute => system.tg_size.map_or(0, |r| u16::from(r) + 1),
+            ShaderStage::Compute => [system.tg_size, system.host_scratch_wave_offset]
+                .into_iter()
+                .flatten()
+                .map(|r| u16::from(r) + 1)
+                .max()
+                .unwrap_or(0),
             ShaderStage::Vertex => NGG_SYSTEM_SGPRS,
             ShaderStage::Fragment => u16::from(meta.user_sgpr_count) + 1,
         };
@@ -469,15 +474,40 @@ impl RegisterAllocator {
         }
     }
 
-    /// The SGPR holding TG_SIZE (wave index in bits 24:20) once the host enables it.
+    /// The SGPR holding TG_SIZE (wave index in bits 24:20 before gfx12) once the host enables it:
+    /// where the guest reads it.
     pub fn tg_size_sgpr(&self) -> Option<u8> {
         self.system.tg_size
     }
 
+    /// gfx12 compute: the SGPR the host loads TG_SIZE into, right after the user SGPRs.
+    pub fn host_tg_size_sgpr(&self) -> Option<u8> {
+        self.system.host_tg_size
+    }
+
+    /// gfx12 compute: the SGPRs the guest reads workgroup IDs X, Y and Z from, where enabled;
+    /// gfx12 has them in TTMP9 and TTMP7 instead.
+    pub fn workgroup_id_sgprs(&self) -> [Option<u8>; 3] {
+        self.system.workgroup_ids
+    }
+
     /// The SGPR gfx10 loads with the wave's scratch offset (compute with SCRATCH_EN); gfx11
     /// leaves it unset.
+    /// Compute before gfx12: the SGPRs the hardware loads the workgroup IDs X, Y and Z into as
+    /// the wave starts (the guest's places), for those RSRC2 enables.
+    pub fn entry_workgroup_id_sgprs(&self) -> [Option<u8>; 3] {
+        self.system.entry_workgroup_ids
+    }
+
     pub fn scratch_wave_offset_sgpr(&self) -> Option<u8> {
         self.system.scratch_wave_offset
+    }
+
+    /// gfx10.3: the SGPR the host loads the scratch wave offset into when it is not the guest's
+    /// ([`Self::scratch_wave_offset_sgpr`]): one higher, behind the TG_SIZE the translation
+    /// enables for the wave index.
+    pub fn host_scratch_wave_offset_sgpr(&self) -> Option<u8> {
+        self.system.host_scratch_wave_offset
     }
 
     /// The SGPRs gfx10 loads with a pixel wave's collision wave ID and intrawave collision
@@ -616,15 +646,7 @@ impl RegisterAllocator {
         interface: &ShaderInterface,
     ) -> ShaderConfig {
         let num_vgprs = self.vgpr_high_water.max(self.vgpr_floor).max(1);
-        let lds_bytes = if interface.lds_bytes > 0 {
-            interface.lds_bytes
-        } else if options.stage == ShaderStage::Compute {
-            interface.guest_pgm_rsrc2.map_or(0, |r| {
-                ((r & RSRC2_LDS_MASK) >> RSRC2_LDS_SHIFT) * LDS_GRANULE_BYTES
-            })
-        } else {
-            0
-        };
+        let lds_bytes = lds_bytes(options, interface);
         ShaderConfig {
             pgm_rsrc1: self.rsrc1(num_vgprs, options, interface),
             pgm_rsrc2: self.rsrc2(meta, lds_bytes, options, interface),
@@ -643,6 +665,27 @@ impl RegisterAllocator {
             & !(RSRC1_VGPRS_MASK | RSRC1_SGPRS_MASK);
         if self.target.is_gfx12() {
             value &= !(RSRC1_DX10_CLAMP | RSRC1_IEEE_MODE);
+            // gfx12 graphics stages have no MEM_ORDERED (radv sets it on gfx10-11 only), and
+            // its merged LS-HS waves get the instance ID in v3, the vertex's second VGPR, so
+            // LS_VGPR_COMP_CNT 1 loads what gfx10's 3 does (radv `radv_postprocess_binary_config`).
+            match options.stage {
+                ShaderStage::Compute => {}
+                ShaderStage::Vertex if interface.vertex_stage == VertexStage::LsHs => {
+                    let field = 3 << RSRC1_HS_LS_VGPR_COMP_CNT_SHIFT;
+                    let instance = value & field == field;
+                    value &= !(RSRC1_HS_MEM_ORDERED | field);
+                    value |= u32::from(instance) << RSRC1_HS_LS_VGPR_COMP_CNT_SHIFT;
+                }
+                // gfx12 NGG waves have three GS VGPRs (see `lowering::Ctx::ngg_input_vgprs`):
+                // GS_VGPR_COMP_CNT 2 loads them all, the primitive ID among them.
+                ShaderStage::Vertex => {
+                    let field = 3 << RSRC1_GS_VGPR_COMP_CNT_SHIFT;
+                    let count = ((value & field) >> RSRC1_GS_VGPR_COMP_CNT_SHIFT).min(2);
+                    value &= !(RSRC1_GRAPHICS_MEM_ORDERED | field);
+                    value |= count << RSRC1_GS_VGPR_COMP_CNT_SHIFT;
+                }
+                ShaderStage::Fragment => value &= !RSRC1_GRAPHICS_MEM_ORDERED,
+            }
         }
         value | encode_vgpr_blocks(num_vgprs, self.wave64)
     }
@@ -662,7 +705,8 @@ impl RegisterAllocator {
         }
         value |= (user & 0x1f) << RSRC2_USER_SGPR_SHIFT;
         if options.stage == ShaderStage::Compute {
-            if meta.uses_wave_id && self.target.is_gfx11_plus() {
+            // gfx10.3 and gfx11 find the wave index in TG_SIZE, gfx12 in TTMP8.
+            if meta.uses_wave_id && matches!(self.target, TargetIsa::Gfx103 | TargetIsa::Gfx11 | TargetIsa::Gfx115) {
                 value |= RSRC2_TG_SIZE_EN;
             }
             if interface.guest_pgm_rsrc2.is_none() {
@@ -700,6 +744,17 @@ impl RegisterAllocator {
             if options.stage == ShaderStage::Fragment && self.target.is_gfx11_plus() {
                 value &= !(RSRC2_PS_LOAD_COLLISION_WAVEID | RSRC2_PS_LOAD_INTRAWAVE_COLLISION);
             }
+            // gfx12 loads a vertex's instance ID right after its vertex ID: ES_VGPR_COMP_CNT 1
+            // where gfx10's 3 reaches it (radv `radv_postprocess_binary_config`).
+            let vertex_es = options.stage == ShaderStage::Vertex
+                && interface.vertex_stage == VertexStage::EsGs
+                && interface.es_input == crate::EsInput::Vertex;
+            if self.target.is_gfx12() && vertex_es {
+                let field = 3 << RSRC2_GS_ES_VGPR_COMP_CNT_SHIFT;
+                let instance = value & field == field;
+                value &= !field;
+                value |= u32::from(instance) << RSRC2_GS_ES_VGPR_COMP_CNT_SHIFT;
+            }
         }
         if self.target.is_gfx12() {
             value &= !RSRC2_TRAP_PRESENT;
@@ -721,6 +776,17 @@ impl RegisterAllocator {
 /// PGM_RSRC1 for a shader whose guest RSRC1 is unknown: [`FLOAT_MODE_DEFAULT`], DX10_CLAMP and
 /// MEM_ORDERED at the stage's bit (plus WGP mode for compute). The VGPR and SGPR counts are
 /// filled in later.
+/// The LDS the program asks for: the interface's, else a compute program's guest RSRC2's.
+pub fn lds_bytes(options: CompileOptions, interface: &ShaderInterface) -> u32 {
+    if interface.lds_bytes > 0 {
+        interface.lds_bytes
+    } else if options.stage == ShaderStage::Compute {
+        interface.guest_pgm_rsrc2.map_or(0, |r| ((r & RSRC2_LDS_MASK) >> RSRC2_LDS_SHIFT) * LDS_GRANULE_BYTES)
+    } else {
+        0
+    }
+}
+
 pub fn default_pgm_rsrc1(stage: ShaderStage) -> u32 {
     let common = (FLOAT_MODE_DEFAULT << RSRC1_FLOAT_MODE_SHIFT) | RSRC1_DX10_CLAMP;
     match stage {

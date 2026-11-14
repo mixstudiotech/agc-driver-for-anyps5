@@ -28,6 +28,9 @@ const NO_EXP_WAIT: u8 = 7;
 const OPSEL_SRC2_HI: u8 = 1 << 2;
 const OPSEL_DST_HI: u8 = 1 << 3;
 const VOP3P_FMA_MIX_F32: u16 = 0x20;
+/// gfx1013 VOP3 forms of `v_mul_f32` and `v_and_b32`.
+const VOP3_MUL_F32: u16 = 0x108;
+const VOP3_AND_B32: u16 = 0x11b;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -52,6 +55,10 @@ struct Request {
     high: bool,
     /// Negation per source as VINTERP encodes it (source 1 is the coordinate).
     neg: u8,
+    /// Absolute value per source, taken before VINTERP reads it.
+    abs: u8,
+    /// The VOP3 output modifier of an f32 result (1: ×2, 2: ×4, 3: ×0.5).
+    omod: u8,
     opsel: u8,
     clamp: bool,
 }
@@ -88,6 +95,8 @@ pub(super) fn lower(ctx: &mut Ctx<'_>, inst: &Instruction) -> Result<(), Compile
             chan: i.chan,
             high: false,
             neg: 0,
+            abs: 0,
+            omod: 0,
             opsel: 0,
             clamp: false,
         },
@@ -128,8 +137,9 @@ pub(super) fn lower_vop3(ctx: &mut Ctx<'_>, inst: &Instruction) -> Result<(), Co
         Kind::P2F16 => OPSEL_DST_HI,
         _ => 0,
     };
-    if v.abs != 0 || v.omod != 0 || v.opsel & !opsel_used != 0 || (!f16 && select & HIGH_HALF != 0)
-    {
+    // ABS takes the sign off a source before VINTERP reads it, and OMOD scales an f32 result
+    // after it: see `emit`.
+    if (f16 && v.omod != 0) || v.opsel & !opsel_used != 0 || (!f16 && select & HIGH_HALF != 0) {
         return Err(unsupported(
             inst,
             ctx.target,
@@ -152,16 +162,36 @@ pub(super) fn lower_vop3(ctx: &mut Ctx<'_>, inst: &Instruction) -> Result<(), Co
             chan: ((select >> CHAN_SHIFT) & 3) as u8,
             high: select & HIGH_HALF != 0,
             neg: v.neg & neg_used,
+            abs: v.abs & neg_used,
+            omod: v.omod,
             opsel: v.opsel,
             clamp: v.clamp,
         },
     )
 }
 
+/// `to = |from|`: the sign bits `mask` leaves cleared.
+fn clear_sign(
+    ctx: &mut Ctx<'_>,
+    inst: &Instruction,
+    to: u8,
+    from: Operand,
+    mask: u32,
+) -> Result<Operand, CompileError> {
+    let and = crate::ir::Vop3::new(
+        Operand::Vgpr(to),
+        [Operand::constant(mask), from, Operand::Raw(0)],
+    );
+    ctx.lower_gfx1013(inst, F::Vop3, VOP3_AND_B32, Fields::Vop3(and))?;
+    Ok(Operand::Vgpr(to))
+}
+
 fn emit(ctx: &mut Ctx<'_>, inst: &Instruction, req: Request) -> Result<(), CompileError> {
     let hoisted = ctx
         .pixel
         .and_then(|plan| plan.hoisted(inst.pc, req.attr, req.chan));
+    // The parameter load and P10's broadcast; |coordinate| and |source 2| above them, taken
+    // only where an ABS modifier asks for them.
     let scratch = ctx.regs.scratch_vgprs(2)?;
     let (param, wait_exp) = match hoisted {
         Some(vgpr) => (vgpr, NO_EXP_WAIT),
@@ -173,15 +203,33 @@ fn emit(ctx: &mut Ctx<'_>, inst: &Instruction, req: Request) -> Result<(), Compi
             (scratch, 0)
         }
     };
+    let coord = match req.abs & 0b010 != 0 && req.kind != Kind::Mov {
+        true => {
+            let to = ctx.regs.scratch_vgprs(3)? + 2;
+            clear_sign(ctx, inst, to, req.coord, 0x7fff_ffff)?
+        }
+        false => req.coord,
+    };
+    let addend = match req.abs & 0b100 != 0 {
+        true => {
+            let to = ctx.regs.scratch_vgprs(4)? + 3;
+            let mask = if req.kind == Kind::P1lvF16 { 0x7fff_7fff } else { 0x7fff_ffff };
+            clear_sign(ctx, inst, to, req.addend, mask)?
+        }
+        false => req.addend,
+    };
+    // An output modifier scales the result after the interpolation, which then clamps last;
+    // the parameter move has no clamp of its own.
+    let scale = req.omod != 0 || (req.kind == Kind::Mov && req.clamp);
     let p = Operand::Vgpr(param);
     let high = u8::from(req.high);
     let vinterp = |opcode, src2, opsel| {
         let v = VInterp {
             vdst: req.vdst,
-            src: [p, req.coord, src2],
+            src: [p, coord, src2],
             neg: req.neg,
             opsel,
-            clamp: req.clamp,
+            clamp: req.clamp && !scale,
             wait_exp,
         };
         derive(inst, F::Vinterp, opcode, 0, Fields::Vinterp(v))
@@ -192,7 +240,7 @@ fn emit(ctx: &mut Ctx<'_>, inst: &Instruction, req: Request) -> Result<(), Compi
         Kind::P1llF16 => ctx.push(vinterp(VINTERP_P10_F16_F32, p, high * 0b101)),
         Kind::P2F16 => {
             let opsel = high | (req.opsel & OPSEL_DST_HI);
-            ctx.push(vinterp(VINTERP_P2_F16_F32, req.addend, opsel));
+            ctx.push(vinterp(VINTERP_P2_F16_F32, addend, opsel));
         }
         Kind::Mov => {
             let Operand::Raw(slot) = req.coord else {
@@ -220,7 +268,7 @@ fn emit(ctx: &mut Ctx<'_>, inst: &Instruction, req: Request) -> Result<(), Compi
             ctx.push(quad_broadcast(inst, p10, p, P10_LANE));
             let mix = Vop3p {
                 vdst: Operand::Vgpr(req.vdst),
-                src: [Operand::Vgpr(p10), req.coord, req.addend],
+                src: [Operand::Vgpr(p10), coord, addend],
                 neg: req.neg,
                 neg_hi: 0,
                 opsel: high | (req.opsel & OPSEL_SRC2_HI),
@@ -230,11 +278,21 @@ fn emit(ctx: &mut Ctx<'_>, inst: &Instruction, req: Request) -> Result<(), Compi
             ctx.lower_gfx1013(inst, F::Vop3p, VOP3P_FMA_MIX_F32, Fields::Vop3p(mix))?;
         }
     }
+    if scale {
+        // 1.0, 2.0, 4.0, 0.5 as inline constants.
+        let factor = Operand::InlineFloat([242, 244, 246, 240][usize::from(req.omod & 3)]);
+        let mut multiply = crate::ir::Vop3::new(
+            Operand::Vgpr(req.vdst),
+            [Operand::Vgpr(req.vdst), factor, Operand::Raw(0)],
+        );
+        multiply.clamp = req.clamp;
+        ctx.lower_gfx1013(inst, F::Vop3, VOP3_MUL_F32, Fields::Vop3(multiply))?;
+    }
     Ok(())
 }
 
 /// `v_mov_b32_dpp vdst, src quad_perm:[lane,lane,lane,lane] fi:1`.
-fn quad_broadcast(origin: &Instruction, vdst: u8, src: Operand, lane: u16) -> Instruction {
+pub(super) fn quad_broadcast(origin: &Instruction, vdst: u8, src: Operand, lane: u16) -> Instruction {
     let dpp = Dpp16 {
         ctrl: lane | (lane << 2) | (lane << 4) | (lane << 6),
         fetch_inactive: true,

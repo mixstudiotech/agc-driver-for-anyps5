@@ -146,31 +146,30 @@ impl NggPlan {
             vertex,
             words: crate::ngg::ring_descriptor(ring, param_count),
         });
-        if params_follow_done_position(ir) {
-            let done: Vec<&Export> = ir
+        let continuation = after_done_position(ir);
+        if continuation.parameters {
+            let done: Vec<(&Instruction, &Export)> = ir
                 .blocks
                 .iter()
                 .filter(|b| b.reachable)
                 .flat_map(|b| &ir.instructions[b.instructions()])
-                .filter_map(export)
-                .filter(|e| is_done_position(e))
+                .filter_map(|inst| export(inst).filter(|e| is_done_position(e)).map(|e| (inst, e)))
                 .collect();
-            let Some(&&first_done) = done.first() else {
+            let Some(&(done_inst, first_done)) = done.first() else {
                 return Ok(plan);
             };
-            let leaves = ir.flow.jumps.values().any(|t| *t == JumpTarget::External);
-            if leaves {
+            if continuation.external {
                 return Err(unsupported(
-                    first,
+                    done_inst,
                     target,
                     "a deferred done position export cannot follow a jump out of the program",
                 ));
             }
-            if done.iter().any(|e| {
+            if done.iter().any(|(_, e)| {
                 (e.target, e.en, e.compr) != (first_done.target, first_done.en, first_done.compr)
             }) {
                 return Err(unsupported(
-                    first,
+                    done_inst,
                     target,
                     "deferring done position exports with different targets or channels",
                 ));
@@ -197,11 +196,34 @@ impl NggPlan {
     }
 }
 
-/// Whether a parameter export can run after a done position export: later in its block or in
-/// a block reachable from it. Computed jumps make every block reachable.
-fn params_follow_done_position(ir: &ShaderIr) -> bool {
-    let has_param =
-        |range: &[Instruction]| range.iter().filter_map(export).any(|e| is_param(e.target));
+#[derive(Default)]
+struct Continuation {
+    parameters: bool,
+    external: bool,
+}
+
+/// What can execute after a done position export. An external fetch call before that export
+/// does not make the continuation leave the program, and returns have bounded destinations.
+fn after_done_position(ir: &ShaderIr) -> Continuation {
+    let mut result = Continuation::default();
+    let inspect = |range: &[Instruction], result: &mut Continuation| {
+        result.parameters |= range.iter().filter_map(export).any(|e| is_param(e.target));
+        result.external |= range.iter().any(|inst| ir.flow.jumps.get(&inst.pc) == Some(&JumpTarget::External));
+    };
+    let block_at = |pc| ir.blocks.iter().position(|block| block.start_pc == pc);
+    let returns: Vec<_> = ir.instructions.iter().filter(|inst| inst.has_flag(flag::CALL))
+        .filter_map(|inst| block_at(inst.pc + 4 * inst.word_count() as u32)).collect();
+    let regions: Vec<_> = ir.layout.regions.iter().filter_map(|region| block_at(region.start)).collect();
+    let follow = |id: usize, work: &mut Vec<usize>| {
+        let block = &ir.blocks[id];
+        work.extend(&block.successors);
+        match ir.flow.jumps.get(&ir.instructions[block.end - 1].pc) {
+            Some(JumpTarget::Return) => work.extend(&returns),
+            Some(JumpTarget::External) => work.extend(&regions),
+            Some(JumpTarget::Open) => work.extend(ir.blocks.iter().filter(|block| block.reachable).map(|block| block.id)),
+            _ => {}
+        }
+    };
     let mut seen = vec![false; ir.blocks.len()];
     let mut work: Vec<usize> = Vec::new();
     for block in ir.blocks.iter().filter(|b| b.reachable) {
@@ -210,10 +232,8 @@ fn params_follow_done_position(ir: &ShaderIr) -> bool {
             .iter()
             .position(|i| export(i).is_some_and(is_done_position))
         {
-            if ir.flow.has_dynamic_jumps() || has_param(&insts[at + 1..]) {
-                return true;
-            }
-            work.extend(&block.successors);
+            inspect(&insts[at + 1..], &mut result);
+            follow(block.id, &mut work);
         }
     }
     while let Some(id) = work.pop() {
@@ -221,12 +241,10 @@ fn params_follow_done_position(ir: &ShaderIr) -> bool {
             continue;
         }
         let block = &ir.blocks[id];
-        if has_param(&ir.instructions[block.instructions()]) {
-            return true;
-        }
-        work.extend(&block.successors);
+        inspect(&ir.instructions[block.instructions()], &mut result);
+        follow(id, &mut work);
     }
-    false
+    result
 }
 
 impl Ctx<'_> {
@@ -420,7 +438,10 @@ impl Ctx<'_> {
             offset: 16 * u16::from(e.target - EXP_PARAM_FIRST),
             offen: false,
             idxen: true,
-            glc: false,
+            // SPI consumes these stores outside the shader's vector caches. Like LLPC's
+            // attribute-through-memory exports and Mesa's ACCESS_COHERENT ring stores,
+            // publish at device scope (GLC on gfx11, SCOPE_DEV on gfx12).
+            glc: true,
             dlc: false,
             slc: false,
             tfe: false,

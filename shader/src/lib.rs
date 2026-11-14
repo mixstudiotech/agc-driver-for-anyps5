@@ -2,6 +2,8 @@
 
 pub mod cache;
 pub mod cfg;
+pub mod clear_table;
+pub mod debug_probe;
 pub mod decode;
 pub mod descriptors;
 pub mod encode;
@@ -9,6 +11,7 @@ pub mod gds;
 pub mod image_reports;
 pub mod ir;
 pub mod isa;
+pub mod link_requests;
 pub mod lowering;
 pub mod mip_stats;
 pub mod ngg;
@@ -19,7 +22,10 @@ use std::fmt;
 pub use cache::{ArtifactCache, CacheKey};
 pub use ir::{ExportInfo, InstructionFamily, ResourceBinding, ResourceKind, ShaderIr};
 
-pub const COMPILER_VERSION: u32 = 1;
+/// Part of every translation's cache key: 5 since lowered blocks are split at their local
+/// labels before the waits and hazard fixes go in, and equal sequences can share a subroutine
+/// (D127).
+pub const COMPILER_VERSION: u32 = 5;
 
 /// Host instruction set a shader is translated for.
 ///
@@ -152,6 +158,47 @@ pub enum PrecisionMode {
     Exact,
 }
 
+impl PrecisionMode {
+    /// The switch as the runtime and the tools read it from `APS5_AGC_PRECISION`: `exact`
+    /// reproduces the PS5's rounding with a multiply and an add; anything else, or no value,
+    /// translates a multiply-add to one FMA (D129).
+    pub fn from_switch(value: Option<&str>) -> Self {
+        match value {
+            Some("exact") => Self::Exact,
+            _ => Self::Fused,
+        }
+    }
+}
+
+/// An immutable copy of exactly captured guest shader bytes. Only proven PC-relative,
+/// read-only memory operands entirely contained in this range may use the copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct InlineData {
+    pub guest_address: u64,
+    pub host_address: u64,
+    pub bytes: u32,
+}
+
+impl InlineData {
+    /// The native V# for a proven PC-relative buffer read. A copy is usable only for a
+    /// linear descriptor whose entire declared span was captured, preserving its OOB bound.
+    /// Callers must separately prove a read-only memory operand and PC-relative provenance.
+    pub fn buffer_descriptor(self, guest: [u32; 4]) -> Option<[u32; 4]> {
+        if guest[1] & (1 << 31) != 0 { return None; }
+        let stride = (guest[1] >> 16) & 0x3fff;
+        let bytes = u64::from(guest[2]).checked_mul(u64::from(stride.max(1)))?;
+        let address = u64::from(guest[0]) | (u64::from(guest[1] & 0xffff) << 32);
+        let offset = address.checked_sub(self.guest_address)?;
+        if bytes == 0 || offset.checked_add(bytes)? > u64::from(self.bytes) { return None; }
+        let host = self.host_address.checked_add(offset)?;
+        if host.checked_add(bytes)? > (1 << 48) { return None; }
+        let mut words = descriptors::convert_vsharp(guest);
+        words[0] = host as u32;
+        words[1] = (words[1] & 0xffff_0000) | (host >> 32) as u32;
+        Some(words)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct ShaderInterface {
     pub user_sgpr_count: Option<u8>,
@@ -159,11 +206,12 @@ pub struct ShaderInterface {
     pub guest_pgm_rsrc2: Option<u32>,
     pub lds_bytes: u32,
     pub scratch_bytes_per_lane: u32,
-    /// Guest virtual address of the first code word. Guest memory stays mapped at the same
-    /// addresses on the GPU, so translated code hands the program guest PCs (`s_getpc_b64`,
-    /// call return addresses) and PC-relative data loads read the original bytes. Required by
+    /// Guest virtual address of the first code word. Translated code hands the program guest
+    /// PCs (`s_getpc_b64`, call return addresses). Data at these addresses must either be
+    /// mapped for the GPU or have an exact immutable copy supplied in `inline_data`. Required by
     /// `s_getpc_b64`; without it, call and jump targets are numbered from zero.
     pub guest_code_address: Option<u64>,
+    pub inline_data: Option<InlineData>,
     /// Pixel shaders: guest SPI_PS_INPUT_ENA and SPI_PS_INPUT_ADDR. The hardware loads the
     /// inputs ENA enables into the VGPR slots ADDR lays out (sizes 2,2,2,3,2,2,2,1 then 1 each),
     /// the same on gfx10 and gfx11.
@@ -183,7 +231,8 @@ pub struct ShaderInterface {
     pub descriptor_lut: Option<u64>,
     /// With [`Self::descriptor_lut`]: the runtime converts the user-SGPR descriptors listed in
     /// [`ShaderArtifact::preconverted_descriptors`] before the dispatch or draw, and the
-    /// translation uses them as they are.
+    /// translation uses them as they are. With [`Self::image_reports`], T#s are always converted
+    /// by the shader so the frame boundary receives their guest descriptors.
     pub preconvert_user_descriptors: bool,
     /// NGG vertex programs on gfx11+: the attribute ring their parameter exports are stored to.
     /// Without it, parameter exports are dropped.
@@ -196,11 +245,65 @@ pub struct ShaderInterface {
     /// with it, pixel shaders count the samples of textures whose T# asks for it.
     pub mip_stats_table: Option<u64>,
     /// GPU address of the runtime's image report table ([`image_reports::TABLE_BYTES`]): with
-    /// it, the program reports the images it finds at run time, whose host copies the runtime
-    /// cannot bring up to date ahead of it.
+    /// it, the program reports the guest T#s it converts, so the runtime can update their host
+    /// copies at the frame boundary.
     pub image_reports: Option<u64>,
+    /// GPU address of the runtime's clear table ([`clear_table::TABLE_BYTES`]), for a program
+    /// the runtime identified as one of the SDK toolkit's fills: its prologue also fills the
+    /// pixels of the render target the filled buffer is the compression metadata of. Only a
+    /// program recognised as a fill ([`ShaderArtifact::buffer_fill`]) gets the prologue.
+    pub clear_table: Option<u64>,
+    /// A program recognised as a fill ([`ShaderArtifact::buffer_fill`]) stores the host's DCC
+    /// clear code where its record is one of the PS5's (`lowering::clear_codes`).
+    pub clear_codes: bool,
+    /// Diagnostics: how many times each T# conversion runs (0 and 1 mean once). The extra passes
+    /// come first and give the same descriptor, so a program costs what its conversions cost
+    /// that many times more and computes the same.
+    pub descriptor_passes: u8,
+    /// With [`Self::descriptor_lut`]: a descriptor the program loads and then reads only as that
+    /// descriptor is converted once where loaded, when that converts less often than at every
+    /// use ([`lowering::in_place`], D124). Without it every descriptor is converted where used.
+    pub in_place_descriptors: bool,
+    /// Equal sequences of the program (descriptor conversions, their rarely run paths) share a
+    /// subroutine ([`encode::outline`], D127).
+    pub outline: encode::outline::Outline,
+    /// Which of the SGPRs an expansion borrows from the guest keep their values: all of them,
+    /// or only those a later instruction reads (`lowering::spill`, D128).
+    pub spilling: lowering::Spilling,
+    /// With [`Self::image_reports`]: a T# conversion first looks the T# up in the table's
+    /// converted part ([`image_reports`]), where the runtime keeps the host form of every image
+    /// it knows, and converts and reports only what it does not find there (D130).
+    pub converted_images: bool,
+    /// The program's cell in the runtime's link request table ([`link_requests`]): with it, a
+    /// computed jump to code the translation does not hold reports its target there before
+    /// the wave ends.
+    pub link_cell: Option<link_requests::LinkCell>,
+    /// With [`Self::descriptor_lut`] on gfx11 and gfx11.5: the host renders the title's DCC
+    /// natively, so a T# with COMPRESSION_EN keeps its DCC fields and metadata address
+    /// ([`descriptors::convert_tsharp_native_dcc`]). Without it the conversion drops them and the
+    /// surface is sampled uncompressed. gfx12 reads no metadata from a T#.
+    pub native_dcc: bool,
     /// [`ShaderStage::Vertex`] programs: the merged hardware stage they run in.
     pub vertex_stage: VertexStage,
+    /// [`VertexStage::EsGs`] programs: what feeds their ES part (the guest's
+    /// VGT_SHADER_STAGES_EN.ES_EN), which decides the input VGPRs gfx12 loads.
+    pub es_input: EsInput,
+    /// The shader debugger's breakpoints: a probe before each stops and records the waves that
+    /// reach it ([`debug_probe`]). Only a replay sets it, on a translation made again.
+    pub debug_probe: Option<debug_probe::DebugProbe>,
+}
+
+/// The ES part of an NGG program ([`VertexStage::EsGs`]). gfx10 and gfx11 load either kind's
+/// inputs into v5-v8; gfx12 loads them from v3, and a vertex's instance ID right after its
+/// vertex ID (radv `declare_vs_input_vgprs`), so the translation lays them out again there.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum EsInput {
+    /// A vertex shader: v5 the vertex ID, v8 the instance ID (ES_EN = ES_STAGE_OFF or REAL).
+    #[default]
+    Vertex,
+    /// A domain shader when the draw tessellates (ES_EN = ES_STAGE_DS): v5-v8 the domain
+    /// coordinates u and v, the relative patch ID and the patch ID.
+    Domain,
 }
 
 /// The merged hardware stage of a [`ShaderStage::Vertex`] program. Both have the same eight
@@ -405,6 +508,8 @@ pub struct ShaderArtifact {
     /// program uses unconverted. The runtime writes their gfx11 form
     /// ([`descriptors::convert_vsharp`] and siblings) before the dispatch or draw.
     pub preconverted_descriptors: Vec<ResourceBinding>,
+    /// T# conversions that had a report table but could not obtain report registers.
+    pub missed_image_reports: usize,
     /// gfx11+ pixel shaders: the SPI_SHADER_COL_FORMAT to program instead of the guest's. Set
     /// when a guest null export became an MRT0 export without data while MRT0 has no export
     /// memory (format ZERO, and no depth export memory to take it instead): MRT0 becomes 32_R
@@ -516,26 +621,7 @@ impl Compiler {
     ) -> Result<ShaderArtifact, CompileError> {
         let ir = self.analyze_linked(words, options, interface, linkage)?;
         let mut registers = regalloc::RegisterAllocator::new(&ir.metadata, options, interface);
-        let user_sgprs_known =
-            interface.user_sgpr_count.is_some() || interface.guest_pgm_rsrc2.is_some();
-        let program = lowering::Lowerer::new(options, self.precision)
-            .with_guest_code_address(interface.guest_code_address)
-            .with_descriptor_conversion(
-                interface.descriptor_lut,
-                interface.preconvert_user_descriptors,
-            )
-            .with_pixel_interface(
-                user_sgprs_known.then_some(ir.metadata.user_sgpr_count),
-                interface.ps_col_format,
-                interface.ps_z_format,
-                interface.dual_source_blend,
-            )
-            .with_attribute_ring(interface.attribute_ring)
-            .with_gds_buffer(interface.gds_buffer)
-            .with_mip_stats_table(interface.mip_stats_table)
-            .with_image_reports(interface.image_reports)
-            .with_vertex_stage(interface.vertex_stage)
-            .lower(&ir, &mut registers)?;
+        let (program, missed_image_reports) = self.lowerer(&ir, options, interface).lower_with_report_count(&ir, &mut registers)?;
         let null_exports = ir
             .instructions
             .iter()
@@ -550,7 +636,7 @@ impl Compiler {
             }
             _ => None,
         };
-        let encoded = encode::Encoder::new(options).encode(&program)?;
+        let encoded = encode::Encoder::new(options).with_outline(interface.outline).encode(&program)?;
         let ngg = match options.stage {
             ShaderStage::Vertex
                 if options.target.is_gfx11_plus()
@@ -591,6 +677,7 @@ impl Compiler {
             user_data_tail_sgpr: ir.metadata.user_data_tail_sgpr,
             uses_pc_relative: ir.metadata.uses_pc_relative,
             preconverted_descriptors: program.preconverted,
+            missed_image_reports,
             spi_shader_col_format,
             ngg,
             external_targets: ir.flow.external.clone(),
@@ -598,6 +685,53 @@ impl Compiler {
             pointer_uses: ir.metadata.pointer_uses.clone(),
             buffer_fill: ir.metadata.buffer_fill,
         })
+    }
+
+    /// The program as the lowering leaves it, before the encoder's passes: every expansion in
+    /// place, its region marks on. For tools and tests that count what a translation holds.
+    pub fn lower_with_interface(
+        &self,
+        words: &[u32],
+        options: CompileOptions,
+        interface: &ShaderInterface,
+    ) -> Result<lowering::LoweredProgram, CompileError> {
+        let ir = self.analyze(words, options, interface)?;
+        let mut registers = regalloc::RegisterAllocator::new(&ir.metadata, options, interface);
+        self.lowerer(&ir, options, interface).lower(&ir, &mut registers)
+    }
+
+    /// The lowering `interface` asks for.
+    fn lowerer(&self, ir: &ShaderIr, options: CompileOptions, interface: &ShaderInterface) -> lowering::Lowerer {
+        let user_sgprs_known =
+            interface.user_sgpr_count.is_some() || interface.guest_pgm_rsrc2.is_some();
+        lowering::Lowerer::new(options, self.precision)
+            .with_guest_code_address(interface.guest_code_address)
+            .with_inline_data(interface.inline_data)
+            .with_descriptor_conversion(
+                interface.descriptor_lut,
+                interface.preconvert_user_descriptors,
+            )
+            .with_native_dcc(interface.native_dcc)
+            .with_pixel_interface(
+                user_sgprs_known.then_some(ir.metadata.user_sgpr_count),
+                interface.ps_col_format,
+                interface.ps_z_format,
+                interface.dual_source_blend,
+            )
+            .with_attribute_ring(interface.attribute_ring)
+            .with_gds_buffer(interface.gds_buffer)
+            .with_mip_stats_table(interface.mip_stats_table)
+            .with_image_reports(interface.image_reports)
+            .with_clear_table(interface.clear_table)
+            .with_clear_codes(interface.clear_codes)
+            .with_descriptor_passes(interface.descriptor_passes)
+            .with_in_place_descriptors(interface.in_place_descriptors)
+            .with_spilling(interface.spilling)
+            .with_converted_images(interface.converted_images)
+            .with_link_cell(interface.link_cell)
+            .with_vertex_stage(interface.vertex_stage)
+            .with_es_input(interface.es_input)
+            .with_debug_probe(interface.debug_probe, regalloc::lds_bytes(options, interface))
     }
 
     fn check(&self, options: CompileOptions) -> Result<(), CompileError> {

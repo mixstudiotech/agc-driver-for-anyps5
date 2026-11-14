@@ -57,6 +57,9 @@ const SUBSTITUTIONS: &[(&str, &str, &str)] = &[
     ("image_sample_c_o_a", "image_sample_c_o", ALL),
     ("image_gather4_c_a", "image_gather4_c", ALL),
     ("image_gather4_c_o_a", "image_gather4_c_o", ALL),
+    // From gfx11 on the wave's done export ends the POPS ordered section (`lowering::pops`);
+    // gfx12 dropped the end that also says so.
+    ("s_endpgm_ordered_ps_done", "s_endpgm", "gfx1200"),
 ];
 
 const ALL: &str = "gfx1030 gfx1100 gfx1151 gfx1200";

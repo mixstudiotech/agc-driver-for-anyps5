@@ -100,7 +100,10 @@ impl GfxIbRecord {
 }
 
 /// GPU cache policy of an allocation: the metadata section's mtype and MALL policy. lfrb sets
-/// mtype 4 (L2 uncached) with MALL "never" only for GL2-bypass buffers and leaves both 0 otherwise.
+/// mtype 4 (L2 uncached) with MALL "never" only for GL2-bypass buffers and leaves both 0 otherwise;
+/// these profiles keep the last-level cache out of GPU write-back: a GPU write that stays in the MALL
+/// past a GL2 write-back reaches memory late, after the fence that covers it and over the CPU's
+/// later write of the same block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CachePolicy {
     pub mtype: u32,
@@ -110,10 +113,20 @@ pub struct CachePolicy {
 impl CachePolicy {
     pub const GL2_CACHED: Self = Self {
         mtype: 0,
-        mall_policy: 0,
+        mall_policy: 1,
     };
     pub const GL2_BYPASS: Self = Self {
         mtype: 4,
+        mall_policy: 1,
+    };
+    /// PAL's record values (`wddmMemoryRecords.cpp`, `{0, 1, 2, 4}` by `MType`): 1 is
+    /// CachedNoncoherent, 2 CachedCoherent.
+    pub const GL2_NONCOHERENT: Self = Self {
+        mtype: 1,
+        mall_policy: 1,
+    };
+    pub const GL2_COHERENT: Self = Self {
+        mtype: 2,
         mall_policy: 1,
     };
 }
@@ -143,13 +156,26 @@ impl BoParameters {
         }
     }
 
-    fn host(va_address: u64) -> Self {
+    /// Device memory in the local heap only, CPU-visible (feature `capture`).
+    #[cfg(feature = "capture")]
+    fn local(policy: CachePolicy) -> Self {
+        Self {
+            flags: AmdPrivateAbi::LOCAL_BO_FLAGS,
+            priority: AmdPrivateAbi::OBSERVED_BO_PRIORITY,
+            alignment: AmdPrivateAbi::BUFFER_ALIGNMENT as u32,
+            heaps: [AmdPrivateAbi::LOCAL_HEAP, 0],
+            policy,
+            va_address: 0,
+        }
+    }
+
+    fn host(va_address: u64, policy: CachePolicy) -> Self {
         Self {
             flags: AmdPrivateAbi::HOST_BO_FLAGS,
             priority: AmdPrivateAbi::HOST_BO_PRIORITY,
             alignment: AmdPrivateAbi::HOST_ALIGNMENT as u32,
             heaps: [AmdPrivateAbi::OBSERVED_PRIMARY_HEAP, 0],
-            policy: CachePolicy::GL2_CACHED,
+            policy,
             va_address,
         }
     }
@@ -167,6 +193,10 @@ pub struct IbEntry {
 impl IbEntry {
     pub const MAIN: u32 = 0;
     pub const PREAMBLE: u32 = 0xc;
+    /// A main IB the KMD must not preempt in the middle: PAL's `IbRecordFlags` sets 4 for every
+    /// stream whose preemption is not enabled. Enabling it needs a context save area in the IB
+    /// record (+32), which these records do not carry.
+    pub const MAIN_NO_PREEMPTION: u32 = 0x4;
 }
 
 /// The AMD allocation records found in a shared allocation's private driver data: the fields
@@ -186,11 +216,35 @@ pub struct SharedRecords {
 }
 
 impl AmdPrivateAbi {
-    pub const PROFILE: &str = "amd-v9-1586-32.0.32015.7029";
+    /// The private ABI (entry version 9) on the 8060S (1002:1586); [`Self::DRIVER_VERSIONS`] are
+    /// the kernel drivers it was verified with.
+    pub const PROFILE: &str = "amd-v9-1586";
     pub const VENDOR_ID: u32 = 0x1002;
     pub const DEVICE_ID: u32 = 0x1586;
     pub const REVISION_ID: u32 = 0xc1;
-    pub const DRIVER_VERSION: u64 = (32u64 << 48) | (32015u64 << 16) | 7029;
+    /// Kernel drivers this private ABI was verified with on mix:
+    /// - 32.0.32015.7029, where its records were observed;
+    /// - 32.0.32029.2010 (installed 2026-11-20): contexts, graphics and compute queues, every
+    ///   memory kind, multi-IB submissions, guest imports and D3D12 shared allocations all
+    ///   worked unchanged (WP0 device runs and a TBDR window run).
+    pub const DRIVER_VERSIONS: [u64; 2] = [Self::driver(32, 32015, 7029), Self::driver(32, 32029, 2010)];
+    /// Accepts any other kernel driver with this private ABI, for checking a new driver release on
+    /// the machine before it is added to [`Self::DRIVER_VERSIONS`].
+    pub const UNVERIFIED_DRIVER_SWITCH: &str = "APS5_WDDM_UNVERIFIED_DRIVER";
+
+    const fn driver(major: u64, minor: u64, build: u64) -> u64 {
+        (major << 48) | (minor << 16) | build
+    }
+
+    pub fn verified_driver(version: u64) -> bool {
+        Self::DRIVER_VERSIONS.contains(&version)
+    }
+
+    /// Whether the kernel driver `version` may be used: a verified one, or any when
+    /// [`Self::UNVERIFIED_DRIVER_SWITCH`] is set.
+    pub fn accepts_driver(version: u64) -> bool {
+        Self::verified_driver(version) || std::env::var_os(Self::UNVERIFIED_DRIVER_SWITCH).is_some()
+    }
     pub const BUFFER_ALIGNMENT: usize = 64 * 1024;
     const ABI_VERSION: u32 = 9;
     /// Entry versions of shared allocations whose layout is read: the D3D12 driver (amdxc64)
@@ -216,6 +270,14 @@ impl AmdPrivateAbi {
     const HOST_BO_FLAGS: u32 = 0x2400_2008;
     const HOST_BO_PRIORITY: u32 = 0x805;
     pub const HOST_ALIGNMENT: usize = 4096;
+    /// The observed device flags with the heap bits of the local heap only: PAL's
+    /// `wddmMemoryRecords.cpp` sets bit 1 and names heap 1 for `GpuHeapLocal` (2 is the invisible
+    /// local heap, 3 GART USWC, 4 GART cacheable). Only the frame player asks for it, to measure
+    /// what the place of guest memory costs (feature `capture`).
+    #[cfg(feature = "capture")]
+    const LOCAL_BO_FLAGS: u32 = (Self::OBSERVED_BO_FLAGS & !0xf) | 1;
+    #[cfg(feature = "capture")]
+    const LOCAL_HEAP: u8 = 1;
     const SECTION_BO_INFO: u32 = 1;
     const GFX_IB_ENTRY_TYPE: u32 = 0;
     const GFX_IP_TYPE: u32 = 1;
@@ -351,18 +413,6 @@ impl AmdPrivateAbi {
         )
     }
 
-    /// Allocation records for a GL2-bypass buffer, the policy every buffer used before per-kind
-    /// cache policies.
-    pub fn allocation(
-        &self,
-        size: u32,
-    ) -> (
-        [u8; AllocationPrivateRecord::SIZE],
-        [u8; Self::RECORDS_BYTES],
-    ) {
-        self.allocation_with(size, CachePolicy::GL2_BYPASS)
-    }
-
     pub fn allocation_with(
         &self,
         size: u32,
@@ -374,40 +424,16 @@ impl AmdPrivateAbi {
         self.records(size, &BoParameters::device(policy))
     }
 
-    /// Records for a device allocation that will be mapped at the fixed GPU VA `address`.
-    pub fn allocation_at(
-        &self,
-        size: u32,
-        policy: CachePolicy,
-        address: u64,
-    ) -> (
-        [u8; AllocationPrivateRecord::SIZE],
-        [u8; Self::RECORDS_BYTES],
-    ) {
-        self.records(
-            size,
-            &BoParameters {
-                va_address: address,
-                ..BoParameters::device(policy)
-            },
-        )
-    }
-
     /// Records for host memory imported as a pinned allocation (`pSystemMem`) and mapped at the
-    /// fixed GPU VA `address`.
-    pub fn host_allocation(
-        &self,
-        size: u32,
-        address: u64,
-    ) -> (
-        [u8; AllocationPrivateRecord::SIZE],
-        [u8; Self::RECORDS_BYTES],
-    ) {
-        self.records(size, &BoParameters::host(address))
+    /// fixed GPU VA `address`, with the supplied GL2 policy.
+    /// Records for device memory in the local heap ([`Self::LOCAL_BO_FLAGS`]).
+    #[cfg(feature = "capture")]
+    pub fn local_allocation_with(&self, size: u32, policy: CachePolicy) -> ([u8; AllocationPrivateRecord::SIZE], [u8; Self::RECORDS_BYTES]) {
+        self.records(size, &BoParameters::local(policy))
     }
 
     pub fn host_allocation_with_policy(&self, size: u32, address: u64, policy: CachePolicy) -> ([u8; AllocationPrivateRecord::SIZE], [u8; Self::RECORDS_BYTES]) {
-        self.records(size, &BoParameters { policy, ..BoParameters::host(address) })
+        self.records(size, &BoParameters::host(address, policy))
     }
 
     fn records(
@@ -537,15 +563,6 @@ impl AmdPrivateAbi {
         let sum = Self::checksum(&private);
         Self::put32(&mut private, AllocationPrivateRecord::CHECKSUM, sum);
         (private, records)
-    }
-
-    /// Submit private data for one main IB.
-    pub fn submission(&self, address: u64, bytes: usize) -> Result<Vec<u8>> {
-        self.submission_entries(&[IbEntry {
-            address,
-            bytes,
-            flags: IbEntry::MAIN,
-        }])
     }
 
     /// Submit private data listing `entries` in execution order.

@@ -1,7 +1,7 @@
-//! The C interface between libSceAgcDriver and AnyPS5's other modules (decisions D21), as AnyPS5's
+//! The C interface between libSceAgcDriver and AnyPS5's other modules, as AnyPS5's
 //! `core/libs/prx/libSceAgcDriver/include/AgcDriver.h` defines it.
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void};
 
 /// What the interface's functions return.
 pub mod result {
@@ -210,17 +210,20 @@ pub struct GuestSparseRange {
     pub reserved: u32,
 }
 
+/// A direct-memory mapping run from `KernelGuestMemoryTypes_nid_no_patch`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GuestMemoryType {
+    pub address: usize,
+    pub bytes: usize,
+    pub memory_type: i32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GuestMemoryType>() == 24);
+
+/// libkernel's call on the APR thread before publishing a read's completion.
+pub type GuestGpuRinse = unsafe extern "C" fn(user: *mut c_void, address: usize, bytes: usize);
+
 /// libc's call into the driver before a guest mapping change over imports (`GuestImportRelease`).
 pub type GuestImportRelease = unsafe extern "C" fn(user: *mut c_void, address: usize, bytes: usize) -> bool;
-
-/// The message of a C string the other side passed, or a placeholder for null.
-///
-/// # Safety
-/// `message` is null or a NUL-terminated string.
-pub unsafe fn message(message: *const c_char) -> String {
-    if message.is_null() {
-        return "(no message)".to_string();
-    }
-    // SAFETY: the caller's contract.
-    unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned()
-}

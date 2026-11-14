@@ -100,6 +100,7 @@ pub struct Analysis {
     pub unbounded_reads: bool,
     /// The decoded code sends GS_ALLOC_REQ ([`sends_gs_alloc_req`]).
     pub gs_alloc_req: bool,
+    pub inline_buffers: Vec<[u32; 4]>,
 }
 
 /// gfx10's GS_ALLOC_REQ message ID, and the `s_sendmsg` and `s_sendmsghalt` opcodes.
@@ -214,6 +215,11 @@ impl Analyses {
             unbounded_stores: has_unbounded_stores(&ir),
             unbounded_reads: has_unbounded_reads(&ir),
             gs_alloc_req: sends_gs_alloc_req(&ir),
+            inline_buffers: ir.metadata.descriptor_uses.iter().filter_map(|used| {
+                if used.kind != shader::ir::ResourceKind::BufferDescriptor || used.access != shader::ir::DescriptorAccess::Loaded { return None; }
+                let shader::ir::DescriptorSource::Inline { words } = &used.source else { return None; };
+                words.as_slice().try_into().ok()
+            }).collect(),
             external: ir.flow.external,
         };
         self.cache.insert(key, analysis.clone());
@@ -248,16 +254,23 @@ pub struct Linked {
     /// Whether the translation sends GS_ALLOC_REQ; `None` without an analysis, or when it
     /// does not but unlinked code it reaches might.
     pub gs_alloc_req: Option<bool>,
+    pub inline_buffers: Vec<[u32; 4]>,
+    /// The program jumps or calls through an address that names no linked code: one the title
+    /// gives it when it runs.
+    pub unlinked: bool,
 }
 
 /// Links the code `program` reaches outside itself: its back half when it is a merged-stage
 /// front half (it ends with a jump through `s[6:7]`), and every jump or call target it holds
-/// in user data, re-analyzing with each new region until no new target appears. `load` reads
-/// the guest code at an address.
+/// in user data, re-analyzing with each new region until no new target appears. A program that
+/// jumps through addresses user data does not give yet takes in `functions`, the function
+/// shaders made so far: the title hands it one of those when it runs. `load` reads the guest
+/// code at an address.
 pub fn link(
     compiler: &Compiler,
     program: &Program<'_>,
     inputs: &LinkInputs,
+    functions: &[u64],
     analyses: &mut Analyses,
     load: &mut dyn FnMut(u64) -> Result<Vec<u32>, String>,
 ) -> Linked {
@@ -269,20 +282,24 @@ pub fn link(
             Ok(analysis) => analysis,
             Err(error) => {
                 linked.notes.push(format!("analysis failed: {error}"));
+                linked.unlinked = false;
                 linked.stores = None;
                 linked.unbounded_stores = None;
                 linked.unbounded_reads = None;
                 linked.gs_alloc_req = None;
+                linked.inline_buffers.clear();
                 break;
             }
         };
         linked.pointer_sgprs.extend(analysis.external.iter().filter_map(|target| target.sgpr));
+        linked.inline_buffers = analysis.inline_buffers.clone();
         let unlinked = analysis.external.iter().any(|target| {
             !target
                 .sgpr
                 .and_then(|sgpr| inputs.sgpr_pair(sgpr))
                 .is_some_and(|address| linked.code.covers(address))
         });
+        linked.unlinked = unlinked;
         linked.stores = Some(analysis.stores || unlinked);
         linked.unbounded_stores = Some(analysis.unbounded_stores || unlinked);
         linked.unbounded_reads = Some(analysis.unbounded_reads || unlinked);
@@ -309,6 +326,9 @@ pub fn link(
             if address != 0 && !linked.code.covers(address) {
                 wanted.push((address, false));
             }
+        }
+        if unlinked {
+            wanted.extend(functions.iter().filter(|&&address| !linked.code.covers(address)).map(|&address| (address, false)));
         }
         let mut added = false;
         for (address, second_half) in wanted {

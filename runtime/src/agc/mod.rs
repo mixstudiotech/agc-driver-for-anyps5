@@ -1,24 +1,24 @@
-//! The Agc modules (`libSceAgc`, `libSceAgcDriver` and the rest) implemented in the runtime
-//! (PLAN P3.4, decisions D3, D4, D7).
+//! The Agc modules (`libSceAgc`, `libSceAgcDriver` and the rest) implemented in the runtime.
 //!
-//! The recording functions write gfx11 PM4 straight into the command buffers the title owns: the
-//! title sizes them with the `*GetSize` functions (which report these host packets) and changes
-//! packets afterwards only through the Patch functions. The title links against [`shell`]
-//! modules whose exports forward here; [`nid`] names those exports.
+//! A record export encodes its command as host PM4 into the game's command buffer and keeps
+//! nothing ([`cmd`], PLAN §5). The title links against [`shell`] modules whose exports forward
+//! here; [`nid`] names them.
 
 use crate::{Error, Result};
 use std::ffi::c_void;
 
 pub mod abi;
 pub mod cache;
+pub mod cmd;
 pub mod defaults_data;
+pub mod diag;
 pub mod driver;
 pub mod exports;
 pub mod guest;
 pub mod nid;
-pub mod record;
 pub mod shell;
-pub mod state;
+pub mod shell_elf;
+
 pub mod target;
 pub mod workloads;
 
@@ -45,6 +45,15 @@ pub struct CommandBuffer {
 pub struct ShaderRegister {
     pub offset: u32,
     pub value: u32,
+}
+
+impl ShaderRegister {
+    /// The register number in a guest list entry. Bits 28..30 are packet index metadata,
+    /// including the SDK's pre-init 0x10000000 placeholder. The C++ PM4 interpreter uses
+    /// this same mask; other high bits remain invalid rather than wrapping to a register.
+    pub const fn register_offset(encoded: u32) -> u32 {
+        encoded & !0x7000_0000
+    }
 }
 
 fn require(condition: bool, function: &str, reason: &str) -> Result<()> {
@@ -133,9 +142,11 @@ impl Writer {
         let wanted = count.checked_add(current.reserved_dw);
         require(wanted.is_some(), function, "command buffer allocation overflow")?;
         let user = current.user_data;
+        let capture = diag::Callback::enter(buffer, current, wanted.unwrap(), function);
         // SAFETY: the title's callback with its own buffer and user data, as the console
         // library calls it.
         let grown = unsafe { callback.unwrap()(buffer, wanted.unwrap(), user) };
+        unsafe { diag::Callback::exit(capture, buffer, grown) };
         if !grown {
             // SAFETY: the callback left a live command buffer behind.
             let after = unsafe { &*buffer };
@@ -169,78 +180,13 @@ impl Writer {
     }
 }
 
-/// The front end: every recording, and the target GPU they are written for (D13).
+/// The front end's GPU target, which opens the device and translates shader objects.
 pub struct Agc {
-    pub recordings: record::Recordings,
     pub target: Box<dyn target::Target>,
-    pub writer: Writer,
 }
 
 impl Agc {
     pub fn new(target: Box<dyn target::Target>) -> Self {
-        Self {
-            recordings: record::Recordings::default(),
-            target,
-            writer: Writer,
-        }
-    }
-
-    /// Writes `op` at `out` for a function that writes one command by itself
-    /// (`sceAgcDriver*WritePacket`): into the recording that owns those commands when one does,
-    /// so what it notes for submission (a cut, an event) is not lost.
-    pub fn write_packet(&self, op: &target::Op<'_>, out: &mut [u32]) -> Result<()> {
-        let address = out.as_mut_ptr() as u64;
-        let mut result = None;
-        self.recordings.with_recording_writing_at(address, |recording| result = Some(recording.recorder.encode_in_place(op, out, address)));
-        match result {
-            Some(result) => result,
-            None => self.target.write(op, out),
-        }
-    }
-
-    /// Records `op` at the up cursor of `buffer` for a function of the `queue` family and
-    /// returns where its footprint starts (what the Agc function returns). A footprint the
-    /// target fails to encode is left as filler and the error returned.
-    ///
-    /// # Safety
-    /// As [`Writer::reserve`].
-    pub unsafe fn emit(
-        &self,
-        buffer: *mut CommandBuffer,
-        queue: target::Queue,
-        op: &target::Op<'_>,
-        function: &str,
-    ) -> Result<*mut u32> {
-        require(!buffer.is_null(), function, "null command buffer")?;
-        let footprint = self.target.footprint(op.kind())?;
-        // SAFETY: the caller's contract.
-        let cursor = unsafe {
-            record::Cursor {
-                bottom: (*buffer).bottom as u64,
-                up: (*buffer).cursor_up as u64,
-            }
-        };
-        let mut claim = self.recordings.enter(buffer as usize, cursor, || self.target.record())?;
-        if footprint == 0 {
-            // SAFETY: the caller's contract.
-            return Ok(unsafe { (*buffer).cursor_up });
-        }
-        // The title's allocation callback runs here, and may record commands of its own on this
-        // buffer: they come first in the stream.
-        // SAFETY: the caller's contract.
-        let start = unsafe { self.writer.allocate(buffer, footprint, function)? };
-        // SAFETY: `allocate` reserved `footprint` dwords at `start` for this command.
-        let out = unsafe { std::slice::from_raw_parts_mut(start, footprint as usize) };
-        let recording = claim.recording();
-        // SAFETY: the caller's contract.
-        unsafe { recording.recorder.set_bounds((*buffer).bottom as u64, (*buffer).top as u64) };
-        if let Err(error) = recording.recorder.encode(queue, op, out, start as u64) {
-            self.target.fill(out);
-            return Err(error);
-        }
-        // SAFETY: the caller's contract; the callback may have moved the buffer to a new chunk,
-        // which the recording continues in.
-        claim.stand(unsafe { (*buffer).bottom as u64 }, start as u64 + u64::from(footprint) * 4);
-        Ok(start)
+        Self { target }
     }
 }

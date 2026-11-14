@@ -227,3 +227,26 @@ fn a_done_export_before_the_end_of_the_ordered_section_is_refused() {
     assert!(error.is_unsupported() && error.to_string().contains("ordered section"), "{error}");
     assert!(ordered_pixel(&words, TargetIsa::Gfx103).is_ok());
 }
+
+// A depth-only pixel shader assembles s20..s27 from three fixed table loads.
+const SPLIT_IMAGE_DESCRIPTOR: &[u32] = &[0xbfa00002,0xbefc0302,0xf40c0100,0xfa000010,0xf4080400,0xfa000030,0xbf8cc07f,0xbe940309,0xbe95030a,0xbe96030b,0xbe970310,0xbe980311,0xbe990312,0xbe9a0313,0xbe820307,0xbe830308,0xf40006c0,0xfa000040,0xbe800305,0xbe810306,0xbe8c047e,0xbefe0a7e,0xc8080000,0xc80c0100,0xc8090001,0xc80d0101,0xbf8cc07f,0xf0800808,0x00050002,0xbf8c3f70,0x7c080004,0x8a8c6a0c,0xbf840004,0xbefe040c,0xf8001890,0x00000000,0xbf810000,0xbefe0480,0xf8001890,0x00000000,0xbf810000];
+
+#[test]
+fn fixed_contiguous_descriptor_words_can_come_from_separate_scalar_loads() {
+    use shader::ir::{DescriptorSource, AddressForm};
+    let interface = ShaderInterface { guest_pgm_rsrc1: Some(0x022c00c0), guest_pgm_rsrc2: Some(4), ..Default::default() };
+    let compiler = Compiler::new(TargetIsa::Gfx115);
+    let options = CompileOptions::new(TargetIsa::Gfx115, ShaderStage::Fragment, 64);
+    let ir = compiler.analyze(SPLIT_IMAGE_DESCRIPTOR, options, &interface).unwrap();
+    let image = ir.metadata.descriptor_uses.iter().find(|used| used.kind == ResourceKind::ImageDescriptor).unwrap();
+    assert!(matches!(&image.source, DescriptorSource::Table(table) if table.root == 0
+        && table.root_form == AddressForm::Pointer && table.links.is_empty() && table.offset == 36));
+    let mut separated = SPLIT_IMAGE_DESCRIPTOR.to_vec(); separated[5] += 4;
+    let ir = compiler.analyze(&separated, options, &interface).unwrap();
+    assert!(ir.metadata.descriptor_uses.iter().filter(|used| used.kind == ResourceKind::ImageDescriptor)
+        .all(|used| used.source == DescriptorSource::Dynamic));
+    let mut shuffled = SPLIT_IMAGE_DESCRIPTOR.to_vec(); shuffled[11] += 1;
+    let ir = compiler.analyze(&shuffled, options, &interface).unwrap();
+    assert!(ir.metadata.descriptor_uses.iter().filter(|used| used.kind == ResourceKind::ImageDescriptor)
+        .all(|used| used.source == DescriptorSource::Dynamic));
+}

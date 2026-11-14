@@ -2,20 +2,22 @@
 //! `driver/tools/present/display_convert.py` with llvm-mc (LLVM 21.1.6, `-arch=amdgcn -mcpu=gfx1013 -mattr=+wavefrontsize64`).
 //! Do not edit by hand.
 
-pub const WORDS: [u32; 275] = [
+pub const WORDS: [u32; 300] = [
     0xf410_0200, // s_load_dwordx16 s[8:23], s[0:1], 0x0
     0xfa00_0000,
     0xf410_0600, // s_load_dwordx16 s[24:39], s[0:1], 0x40
     0xfa00_0040,
     0xf40c_0a00, // s_load_dwordx8 s[40:47], s[0:1], 0x80
     0xfa00_0080,
+    0xf40c_0f00, // s_load_dwordx8 s[60:67], s[0:1], 0xa0
+    0xfa00_00a0,
     0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
     0xbf09_2403, // s_cmp_ge_u32 s3, s36
-    0xbf85_0106, // s_cbranch_scc1 done
+    0xbf85_011d, // s_cbranch_scc1 done
     0xd746_0001, // v_lshl_add_u32 v1, s2, 6, v0
     0x0401_0c02,
     0x7da8_0223, // v_cmpx_gt_u32_e32 s35, v1
-    0xbf88_0102, // s_cbranch_execz done
+    0xbf88_0119, // s_cbranch_execz done
     0x9330_2203, // s_mul_i32 s48, s3, s34
     0x9ab1_2203, // s_mul_hi_u32 s49, s3, s34
     0x8030_2030, // s_add_u32 s48, s48, s32
@@ -29,15 +31,15 @@ pub const WORDS: [u32; 275] = [
     0x8738_812f, // s_and_b32 s56, s47, 1
     0x80b2_2603, // s_sub_u32 s50, s3, s38
     0xbf09_2832, // s_cmp_ge_u32 s50, s40
-    0xbf85_00f5, // s_cbranch_scc1 outside_row
+    0xbf85_010c, // s_cbranch_scc1 outside_row
     0x4e06_0225, // v_subrev_nc_u32_e32 v3, s37, v1
     0xbf06_8038, // s_cmp_eq_u32 s56, 0
     0xbf85_0002, // s_cbranch_scc1 sample
     0x7da8_0627, // v_cmpx_gt_u32_e32 s39, v3
-    0xbf88_00ef, // s_cbranch_execz done
+    0xbf88_0106, // s_cbranch_execz done
     // sample:
     0xbf06_840f, // s_cmp_eq_u32 s15, 4
-    0xbf85_00b0, // s_cbranch_scc1 fill
+    0xbf85_00c7, // s_cbranch_scc1 fill
     0x8034_c127, // s_add_u32 s52, s39, -1
     0x2608_0634, // v_min_u32_e32 v4, s52, v3
     0xd569_0004, // v_mul_lo_u32 v4, v4, s43
@@ -53,6 +55,31 @@ pub const WORDS: [u32; 275] = [
     0x9036_9036, // s_lshr_b32 s54, s54, 16
     0x8037_c12e, // s_add_u32 s55, s46, -1
     0x83b6_3736, // s_min_u32 s54, s54, s55
+    0x8737_822f, // s_and_b32 s55, s47, 2
+    0xbf06_8037, // s_cmp_eq_u32 s55, 0
+    0xbf85_0014, // s_cbranch_scc1 address
+    0x7e0a_0236, // v_mov_b32_e32 v5, s54
+    0xf000_0f08, // image_load v[13:16], v[4:5], s[60:67] dmask:0xf dim:SQ_RSRC_IMG_2D
+    0x000f_0d04,
+    0xbf8c_3f70, // s_waitcnt vmcnt(0)
+    0xbf09_820f, // s_cmp_ge_u32 s15, 2
+    0xbf85_0007, // s_cbranch_scc1 ten_bit_channels
+    0xd76f_000d, // v_lshl_or_b32 v13, v14, 8, v13
+    0x0435_110e,
+    0xd76f_000d, // v_lshl_or_b32 v13, v15, 16, v13
+    0x0435_210f,
+    0xd76f_000d, // v_lshl_or_b32 v13, v16, 24, v13
+    0x0435_3110,
+    0xbf82_007c, // s_branch texel
+    // ten_bit_channels:
+    0xd76f_000d, // v_lshl_or_b32 v13, v14, 10, v13
+    0x0435_150e,
+    0xd76f_000d, // v_lshl_or_b32 v13, v15, 20, v13
+    0x0435_290f,
+    0xd76f_000d, // v_lshl_or_b32 v13, v16, 30, v13
+    0x0435_3d10,
+    0xbf82_0075, // s_branch texel
+    // address:
     0x360a_08ff, // v_and_b32_e32 v5, 0xfff, v4
     0x0000_0fff,
     0x8737_ff36, // s_and_b32 s55, s54, 0xfff
@@ -170,6 +197,7 @@ pub const WORDS: [u32; 275] = [
     0xdc30_8000, // global_load_dword v13, v[8:9], off
     0x0d7d_0008,
     0xbf8c_3f70, // s_waitcnt vmcnt(0)
+    // texel:
     0xbf06_810f, // s_cmp_eq_u32 s15, 1
     0xbf85_0006, // s_cbranch_scc1 swap
     0xbf06_820f, // s_cmp_eq_u32 s15, 2

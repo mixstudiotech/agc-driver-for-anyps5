@@ -1,3 +1,4 @@
+pub mod guest_layout;
 pub mod host_pm4;
 
 #[cfg(all(feature = "wddm", target_os = "windows"))]
@@ -5,6 +6,50 @@ pub mod wddm;
 
 #[cfg(all(feature = "libdrm-amdgpu", target_os = "linux"))]
 pub mod libdrm_amdgpu;
+
+/// The backend of this build, under one name for code and tests that run on either.
+#[cfg(all(feature = "wddm", target_os = "windows"))]
+pub use wddm as platform;
+#[cfg(all(feature = "libdrm-amdgpu", target_os = "linux"))]
+pub use libdrm_amdgpu as platform;
+
+/// Which hardware queue a submission runs on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueueKind {
+    Graphics,
+    Compute,
+    ComputeQueue(u8),
+    /// The driver's own compute queue: work no title queue owns, such as converting surfaces
+    /// into the mirror window, ordered against title submissions by OS-level waits.
+    Driver,
+    /// The queue that keeps the compute engine active (D135): it runs parks and nothing else.
+    Keeper,
+}
+
+impl From<crate::residency::Queue> for QueueKind {
+    fn from(queue: crate::residency::Queue) -> Self {
+        use crate::residency::Queue;
+        match queue {
+            Queue::Graphics => Self::Graphics,
+            Queue::Compute => Self::Compute,
+            Queue::ComputeQueue(index) => Self::ComputeQueue(index),
+        }
+    }
+}
+
+/// Guest compute queues beyond the first take indices 1 to [`MAX_GUEST_COMPUTE_QUEUE`].
+pub const MAX_GUEST_COMPUTE_QUEUE: u8 = 56;
+
+/// How a host stream is laid out in IBs (FINAL-REPORT §6, Milestone 1: one IB first, then a
+/// multi-entry submission with a 0xC-flagged state block, then chained IBs).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmitLayout {
+    /// One IB.
+    Single,
+    /// IBs of at most `max_dwords` each, linked by INDIRECT_BUFFER CHAIN packets; only the
+    /// first is listed in the submission.
+    Chained { max_dwords: usize },
+}
 
 /// What a buffer is for. The transport derives the buffer's GPU cache policy and protection from
 /// it (FINAL-REPORT §2-A P1: per-buffer cache policy instead of GL2-uncached everywhere).
@@ -34,7 +79,7 @@ impl MemoryKind {
     }
 }
 
-/// GPU virtual address layout of the native graphics path (FINAL-REPORT §1, "GPU VA layout").
+/// GPU virtual address layout of the host device (FINAL-REPORT §1, "GPU VA layout").
 pub mod va {
     /// Guest addresses: the same VA range as AnyPS5's guest arena.
     pub const GUEST_BASE: u64 = 0x0000_0001_0000;
@@ -53,10 +98,16 @@ pub mod va {
     pub const IMPORT_WINDOW_BYTES: u64 = 8 << 20;
     /// The guest page size (PS5_PAGE_SIZE): imports start and end on guest pages.
     pub const GUEST_PAGE_BYTES: u64 = 16 << 10;
-    /// Host-layout copies of guest surfaces live at guest VA + 2^40.
+    /// The mirror window: every guest import is mapped a second time at guest VA + 2^40,
+    /// where tiled surfaces are addressed in the host's layout. A page the driver converts into
+    /// maps driver memory there instead.
     pub const HOST_COPY_OFFSET: u64 = 1 << 40;
     pub const HOST_COPY_BASE: u64 = 0x0100_0000_0000;
     pub const HOST_COPY_END: u64 = 0x0200_0000_0000;
+    /// The mirror's offset from guest addresses: [`HOST_COPY_OFFSET`].
+    pub const MIRROR_OFFSET: u64 = HOST_COPY_OFFSET;
+    /// The granule in which a mirror page maps the guest alias or driver memory: the GPU page.
+    pub const MIRROR_PAGE_BYTES: u64 = 4096;
     /// Runtime-owned memory: IBs, translated code, rings, readback and interchange buffers.
     pub const RUNTIME_BASE: u64 = 0x0200_0000_0000;
     /// The last GPU VA the KMD hands out on the verified profile (the driver-private va_end).
@@ -86,4 +137,10 @@ pub mod va {
         }
     }
 
+    /// The mirror address of guest address `guest`.
+    pub const fn mirror(guest: u64) -> u64 {
+        guest + MIRROR_OFFSET
+    }
+
+    const _: () = assert!(MIRROR_OFFSET % MIRROR_PAGE_BYTES == 0 && GUEST_PAGE_BYTES % MIRROR_PAGE_BYTES == 0);
 }

@@ -1,5 +1,6 @@
 pub mod hazards;
 mod layout;
+pub mod outline;
 mod vmem_waits;
 
 #[cfg(test)]
@@ -68,15 +69,25 @@ pub struct Encoded {
 #[derive(Clone, Copy, Debug)]
 pub struct Encoder {
     options: CompileOptions,
+    outline: outline::Outline,
 }
 
 impl Encoder {
     pub fn new(options: CompileOptions) -> Self {
-        Self { options }
+        Self { options, outline: outline::Outline::Off }
+    }
+
+    /// Equal sequences of the program share a subroutine ([`outline`]).
+    pub fn with_outline(mut self, outline: outline::Outline) -> Self {
+        self.outline = outline;
+        self
     }
 
     pub fn encode(&self, program: &LoweredProgram) -> Result<Encoded, CompileError> {
         let mut program = program.clone();
+        outline::run(&mut program, self.outline);
+        // The passes that follow control flow see every branch and label of an expansion.
+        program.split();
         vmem_waits::insert(&mut program);
         hazards::insert(&mut program);
         let target = self.options.target;
@@ -90,6 +101,7 @@ impl Encoder {
         };
         let mut falls_through = true;
         let mut stub = DispatchStub::default();
+        let mut previous: Option<&Instruction> = None;
         for block in &program.blocks {
             let dispatch = block.guest_pc == DISPATCH_LABEL;
             if dispatch && falls_through {
@@ -98,24 +110,30 @@ impl Encoder {
             layout.label(block.guest_pc);
             // The dispatch and miss stubs stay whole: the table is addressed from inside them.
             let stubs = matches!(block.guest_pc, DISPATCH_LABEL | MISS_LABEL);
-            let mut previous: Option<&Instruction> = None;
+            // A block split off the one before it is still inside that one's expansions.
+            if !block.continues {
+                previous = None;
+            }
             for inst in &block.instructions {
                 if (LOCAL_LABEL_BASE..PROLOGUE_LABEL).contains(&inst.pc) {
                     layout.label(inst.pc);
                 }
                 let site = !stubs
                     && previous.is_none_or(|before| target.is_gfx11_plus() && separable(before, inst));
+                // A subroutine comes back to the word after its call: a pool of islands there is
+                // one that execution falls into.
+                let falls = inst.falls_through() || inst.is_host_call();
                 let unit = layout.push(Unit {
                     words: encode_instruction(inst, target)?,
                     target: inst.branch_target,
                     pc: inst.pc,
-                    falls_through: inst.falls_through(),
+                    falls_through: falls,
                     site,
                 });
                 if dispatch {
                     stub.note(inst, unit);
                 }
-                falls_through = inst.falls_through();
+                falls_through = falls;
                 previous = Some(inst);
             }
         }

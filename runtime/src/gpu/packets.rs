@@ -1,6 +1,5 @@
 //! Host PM4 the driver builds for itself, in a growing buffer: queue preambles and presentation
-//! passes. The packets follow radv and come from the definitions generated from Mesa (decisions
-//! D17).
+//! passes. The packets follow radv and use the definitions generated from Mesa.
 
 use super::regs::HostRegister;
 use crate::agc::header;
@@ -55,6 +54,11 @@ pub struct PacketStream {
 }
 
 impl PacketStream {
+    pub fn pad_to(&mut self, dwords: usize, prefix: usize) {
+        let end = (prefix + self.words.len()).next_multiple_of(dwords) - prefix;
+        self.words.resize(end, 0xffff1000);
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -68,6 +72,11 @@ impl PacketStream {
         &self.words
     }
 
+    /// Whether the stream is for a compute queue.
+    pub fn is_compute(&self) -> bool {
+        self.compute
+    }
+
     pub fn into_words(self) -> Vec<u32> {
         self.words
     }
@@ -78,6 +87,11 @@ impl PacketStream {
         self.words.resize(at + dwords as usize, 0);
         self.words[at] = header(opcode, dwords, 0)?;
         Ok(&mut self.words[at..])
+    }
+
+    /// Whole packets built elsewhere.
+    pub fn extend(&mut self, words: &[u32]) {
+        self.words.extend_from_slice(words);
     }
 
     /// A packet the caller built: `flags` go in the low bits of its header.
@@ -113,12 +127,18 @@ impl PacketStream {
         self.raw_packet(pkt3::CONTEXT_CONTROL, 0, &[0x8000_0000, 0x8000_0000])
     }
 
-    /// EVENT_WRITE without a payload.
+    /// EVENT_WRITE without a payload. On a compute stream a CS_PARTIAL_FLUSH takes PAL's MEC form
+    /// (`CmdUtil::BuildNonSampleEventWrite`): `offload_enable` lets the scheduler take the waiting
+    /// queue off its hardware slot until its dispatches have drained.
     pub fn event_write(&mut self, event_type: u32, index: u32) -> Result<()> {
         use cp::pfp::EVENT_WRITE as E;
+        let offload = self.compute && event_type == event::CS_PARTIAL_FLUSH;
         let packet = self.packet(E::OPCODE, 2)?;
         E::EVENT_TYPE.set(packet, event_type);
         E::EVENT_INDEX.set(packet, index);
+        if offload {
+            cp::mec::EVENT_WRITE::OFFLOAD_ENABLE.set(packet, 1);
+        }
         Ok(())
     }
 
@@ -154,20 +174,6 @@ impl PacketStream {
         Ok(())
     }
 
-    /// RELEASE_MEM writing the GPU clock to `target` once the work before it has finished: radv's
-    /// `radv_write_timestamp` at the bottom of the pipe.
-    pub fn release_timestamp(&mut self, target: u64) -> Result<()> {
-        use cp::meg::RELEASE_MEM as R;
-        let packet = self.packet(R::OPCODE, R::WORDS)?;
-        R::EVENT_TYPE.set(packet, event::BOTTOM_OF_PIPE_TS);
-        R::EVENT_INDEX.set(packet, R::enums::event_index::END_OF_PIPE);
-        R::DATA_SEL.set(packet, R::enums::data_sel::SEND_GPU_CLOCK_COUNTER);
-        R::INT_SEL.set(packet, R::enums::int_sel::SEND_DATA_AND_WRITE_CONFIRM);
-        packet[3] = target as u32;
-        packet[4] = (target >> 32) as u32;
-        Ok(())
-    }
-
     /// COPY_DATA of the GPU clock to `target` as the micro engine reaches it: radv's
     /// `radv_write_timestamp` at the top of the pipe.
     pub fn copy_timestamp(&mut self, target: u64) -> Result<()> {
@@ -181,6 +187,27 @@ impl PacketStream {
         C::WR_CONFIRM.set(packet, 1);
         packet[4] = target as u32;
         packet[5] = (target >> 32) as u32;
+        Ok(())
+    }
+
+    /// WAIT_REG_MEM on memory by the micro engine (the MEC on a compute queue): waits until the
+    /// 32-bit word at `address` is at least `reference`. The poll allocates no cache line, so it
+    /// reads memory each time and sees a word the CPU or a shader writes, as the guest's waits do
+    /// (D103). While it waits the MEC serves the other queues of its pipe.
+    pub fn wait_memory_at_least(&mut self, address: u64, reference: u32, poll: u32) -> Result<()> {
+        use cp::pfp::WAIT_REG_MEM as W;
+        if address & 3 != 0 {
+            return Err(Error::invalid("a memory wait needs an aligned 32-bit word"));
+        }
+        let packet = self.packet(W::OPCODE, W::WORDS)?;
+        W::FUNCTION.set(packet, W::enums::function::GREATER_THAN_OR_EQUAL_REFERENCE_VALUE);
+        W::MEM_SPACE.set(packet, W::enums::mem_space::MEMORY_SPACE);
+        W::CACHE_POLICY.set(packet, W::enums::cache_policy::NOA);
+        packet[2] = address as u32;
+        packet[3] = (address >> 32) as u32;
+        packet[4] = reference;
+        packet[5] = u32::MAX;
+        packet[6] = poll;
         Ok(())
     }
 

@@ -13,35 +13,58 @@ fn replace(value: u32, lo: u32, width: u32, field_value: u32) -> u32 {
 
 pub type Translated = Result<u32, &'static str>;
 
-/// DB_RENDER_CONTROL: keep [12:0], PS_INVOKE_DISABLE [13] to [14], and keep host depth and
-/// stencil uncompressed (no host HTILE). With no HTILE, resummarize and decompress passes have
-/// nothing to do, so those bits are dropped and the pass draws as the CPU executor draws it;
-/// depth/stencil-to-colour copies move data and need a shader pass.
+/// DB_RENDER_CONTROL: keep [12:0], PS_INVOKE_DISABLE [13] to [14]. The host keeps the title's
+/// HTILE (D111), so the title's clear, compress-disable, resummarize and decompress bits mean
+/// on the host what they mean on the console. Depth/stencil-to-colour copies move data and
+/// need a shader pass.
 pub fn db_render_control(guest: u32) -> Translated {
     const DEPTH_COPY: u32 = 1 << 2;
     const STENCIL_COPY: u32 = 1 << 3;
-    const RESUMMARIZE_ENABLE: u32 = 1 << 4;
-    const STENCIL_COMPRESS_DISABLE: u32 = 1 << 5;
-    const DEPTH_COMPRESS_DISABLE: u32 = 1 << 6;
-    const DECOMPRESS_ENABLE: u32 = 1 << 12;
     if guest & (DEPTH_COPY | STENCIL_COPY) != 0 {
         return Err("DB_RENDER_CONTROL depth/stencil copy passes need a shader copy");
     }
-    Ok((guest & 0x0fff & !RESUMMARIZE_ENABLE & !DECOMPRESS_ENABLE)
-        | (field(guest, 13, 1) << 14)
-        | STENCIL_COMPRESS_DISABLE
-        | DEPTH_COMPRESS_DISABLE)
+    Ok((guest & 0x1fff) | (field(guest, 13, 1) << 14) | Compression::get().depth_planes_off)
 }
 
-/// PA_SC_FSR_ENABLE (`sce::Agc::CxPaScFsrEnable`, PS5 only): flexible scaled rasterization of
-/// viewports [15:0], their any-enabled summary [31]. gfx11 rasterizes without it, so only the
-/// value that enables none is honoured.
-pub fn fsr_disabled(guest: u32) -> Translated {
-    if guest == 0 {
-        Ok(0)
-    } else {
-        Err("flexible scaled rasterization (PS5 FSR distortion viewports) has no gfx11 counterpart")
+/// Whole-frame comparisons of the host's compression (`APS5_AGC_COMPRESSION`, a comma-separated
+/// list): `planes-off` keeps the HTILE but has the depth block write every tile expanded
+/// (DB_RENDER_CONTROL's STENCIL_COMPRESS_DISABLE [5] and DEPTH_COMPRESS_DISABLE [6]);
+/// `blocks-off` keeps the DCC metadata but has the colour block write every block uncompressed
+/// (FDCC_CONTROL's DCC_COMPRESS_DISABLE [23]). Clears and reads through the metadata stay as
+/// they are, so a picture that changes names the compressed encoding as what is read wrong.
+struct Compression {
+    depth_planes_off: u32,
+    color_blocks_off: u32,
+}
+
+impl Compression {
+    fn get() -> &'static Self {
+        static CHOICE: std::sync::OnceLock<Compression> = std::sync::OnceLock::new();
+        CHOICE.get_or_init(|| {
+            let choice = std::env::var("APS5_AGC_COMPRESSION").unwrap_or_default();
+            let has = |name: &str| choice.split(',').any(|part| part.trim() == name);
+            let chosen = Self {
+                depth_planes_off: if has("planes-off") { 3 << 5 } else { 0 },
+                color_blocks_off: if has("blocks-off") { 1 << 23 } else { 0 },
+            };
+            if chosen.depth_planes_off | chosen.color_blocks_off != 0 {
+                crate::diag!("[agc] APS5_AGC_COMPRESSION={choice}: depth planes {}, colour blocks {}",
+                    if chosen.depth_planes_off != 0 { "written expanded" } else { "compressed" },
+                    if chosen.color_blocks_off != 0 { "written uncompressed" } else { "compressed" });
+            }
+            chosen
+        })
     }
+}
+
+/// DB_HTILE_SURFACE for the title's HTILE kept on the host (D111): the whole cache and pipe
+/// alignment, as radv programs every HTILE from gfx10 on (Mesa `ac_init_gfx9_ds_surface`), and
+/// the title's DST_OUTSIDE_ZERO_TO_ONE [16]. The preload fields below it are gone.
+pub fn db_htile_surface(guest: u32) -> u32 {
+    const FULL_CACHE: u32 = 1 << 1;
+    const DST_OUTSIDE_ZERO_TO_ONE: u32 = 1 << 16;
+    const PIPE_ALIGNED: u32 = 1 << 18;
+    FULL_CACHE | PIPE_ALIGNED | (guest & DST_OUTSIDE_ZERO_TO_ONE)
 }
 
 /// DB_COUNT_CONTROL: ZPASS_INCREMENT_DISABLE [0] is gone.
@@ -52,33 +75,6 @@ pub fn db_count_control(guest: u32) -> Translated {
 /// DB_RENDER_OVERRIDE: FORCE_QC_SMASK_CONFLICT [15] is gone.
 pub fn db_render_override(guest: u32) -> Translated {
     Ok(guest & !(1 << 15))
-}
-
-/// gfx11 depth swizzles are 64KB_Z_X and 256KB_Z_X (banned on APUs); host-layout depth copies
-/// use 64KB_Z_X.
-const SW_64KB_Z_X: u32 = 24;
-
-/// DB_Z_INFO: no HTILE on the host (TILE_SURFACE_ENABLE [29] clear), host copy in 64KB_Z_X. A
-/// null depth target gets NUM_SAMPLES 3 so the DB never clamps the exposed sample count.
-pub fn db_z_info(guest: u32) -> Translated {
-    const TILE_SURFACE_ENABLE: u32 = 1 << 29;
-    let host = guest & !TILE_SURFACE_ENABLE;
-    Ok(if field(host, 0, 2) == 0 {
-        replace(host, 2, 2, 3)
-    } else {
-        replace(host, 4, 5, SW_64KB_Z_X)
-    })
-}
-
-/// DB_STENCIL_INFO: TILE_STENCIL_DISABLE [29] set (no HTILE), host copy in 64KB_Z_X.
-pub fn db_stencil_info(guest: u32) -> Translated {
-    const TILE_STENCIL_DISABLE: u32 = 1 << 29;
-    let host = guest | TILE_STENCIL_DISABLE;
-    Ok(if field(host, 0, 1) == 0 {
-        host
-    } else {
-        replace(host, 4, 5, SW_64KB_Z_X)
-    })
 }
 
 /// PA_SU_HARDWARE_SCREEN_OFFSET: gfx11 needs 32-pixel alignment; odd 16-pixel fields round down
@@ -116,6 +112,25 @@ pub fn tmpring_size(guest: u32, shader_engines: u32) -> Translated {
     Ok(waves.div_ceil(shader_engines.max(1)) | (wave_256 << 12))
 }
 
+pub const COMPUTE_SCRATCH_BYTES: u32 = 16 << 20;
+pub const GRAPHICS_SCRATCH_BYTES: u32 = 32 << 20;
+
+/// Limit concurrent scratch waves to those that fit the allocation. The graphics
+/// queue also provisions scratch for translated programs through its default size.
+pub fn backed_tmpring_size(guest: u32, engines: u32, bytes: u32, minimum: u32) -> Translated {
+    let requested = tmpring_size(guest, engines)?;
+    let stride = (requested >> 12).max(minimum >> 12);
+    if stride == 0 {
+        return Ok(requested);
+    }
+    let capacity = bytes / 256 / stride / engines.max(1);
+    if capacity == 0 {
+        return Err("scratch allocation cannot hold one wave per shader engine");
+    }
+    let waves = (requested & 0xfff).max(minimum & 0xfff).min(capacity);
+    Ok(stride << 12 | waves)
+}
+
 /// One gfx10 blend factor (`BlendOp`): 0-10 unchanged, 13-20 shift down by two, 11/12
 /// (BOTH_SRC_ALPHA, BOTH_INV_SRC_ALPHA) have no gfx11 encoding.
 pub fn blend_factor(guest: u32) -> Translated {
@@ -151,14 +166,18 @@ pub fn cb_blend_control(guest: u32) -> Translated {
     Ok(host)
 }
 
-/// CB_COLOR_CONTROL: MODE DISABLE/NORMAL unchanged. Host colour surfaces are never compressed,
-/// so ELIMINATE_FAST_CLEAR (2), DECOMPRESS (4), FMASK_DECOMPRESS (5) and DCC_DECOMPRESS (6)
-/// passes write nothing, as in the CPU executor: they become DISABLE. RESOLVE has no gfx11
+/// CB_COLOR_CONTROL: MODE DISABLE/NORMAL unchanged. The host keeps the title's DCC (D112), so
+/// a DCC_DECOMPRESS pass (6) is one on the host too, where the mode is 3 (radv's
+/// `V_028808_CB_DCC_DECOMPRESS_GFX11`). ELIMINATE_FAST_CLEAR (2) has nothing to do: gfx11 has no
+/// clear colour register and reads its other clear codes as they are. DECOMPRESS (4) and
+/// FMASK_DECOMPRESS (5) work on CMASK and FMASK, which gfx11 lacks. Those passes become
+/// DISABLE. RESOLVE has no gfx11
 /// mode and needs a shader resolve. Keeps DISABLE_DUAL_QUAD, DEGAMMA_ENABLE and ROP3.
 pub fn cb_color_control(guest: u32) -> Translated {
     let mode = match field(guest, 4, 3) {
         mode @ (0 | 1) => mode,
-        2 | 4..=6 => 0,
+        2 | 4 | 5 => 0,
+        6 => 3,
         3 => return Err("CB_COLOR_CONTROL RESOLVE has no gfx11 mode; resolve in a shader"),
         _ => return Err("CB_COLOR_CONTROL reserved mode"),
     };
@@ -307,6 +326,16 @@ pub fn ge_cntl(
     Ok(shader::ngg::ge_cntl(target, onchip, guest_ge_cntl))
 }
 
+/// The shader object's guest GE_CNTL. Fold the compiler's on-chip subgroup counts
+/// into gfx10's own PRIM_GRP_SIZE/VERT_GRP_SIZE fields, preserving guest controls.
+/// These low eighteen bits share their layout with gfx11; host-only PRIM_GRP_SIZE
+/// and break/strip controls must remain private to PM4 emission.
+pub fn guest_ge_cntl(guest: u32, onchip: u32) -> Translated {
+    const GROUP_SIZES: u32 = 0x3_ffff;
+    let groups = ge_cntl(shader::TargetIsa::Gfx115, guest, onchip)? & GROUP_SIZES;
+    Ok((guest & !GROUP_SIZES) | groups)
+}
+
 /// CB_COLORn_INFO: FORMAT [6:2] to [4:0]; keep LINEAR_GENERAL, NUMBER_TYPE, COMP_SWAP, the
 /// blend and rounding bits and BLEND_OPT_*; drop ENDIAN, fast clear, compression, CMASK/FMASK
 /// and DCC_ENABLE (which moves to FDCC_CONTROL).
@@ -323,9 +352,14 @@ pub fn cb_color_info(guest: u32) -> Translated {
         | (field(guest, 20, 6) << 20))
 }
 
+/// Preserve neither zero/one shortcut and ignore no source or destination component.
+/// OPT_COMB_NONE leaves the actual equation to CB_BLENDn_CONTROL. The four factor
+/// fields use PRESERVE_NONE_IGNORE_NONE rather than assuming blend is disabled.
+pub const SX_BLEND_NO_OPT: u32 = 7 | (7 << 4) | (7 << 16) | (7 << 20);
+
 /// SX_MRTn_BLEND_OPT for guest CB_BLENDn_CONTROL, as radv's `radv_translate_blend_equation` and
-/// `radv_emit_color_blend` compute it: every MRT needs a value, a blend-disabled one included,
-/// because RB+ drops the colour of an MRT left at OPT_COMB_NONE.
+/// `radv_emit_color_blend` compute it. This optimized companion is valid only while its
+/// matching equation remains in CB_BLENDn_CONTROL; OPT_COMB_NONE is the neutral fallback.
 pub fn sx_mrt_blend_opt(blend: u32) -> u32 {
     const ENABLE: u32 = 1 << 30;
     const SEPARATE_ALPHA: u32 = 1 << 29;
@@ -405,30 +439,48 @@ pub fn cb_color_attrib(guest: u32) -> Translated {
     Ok(field(guest, 15, 2) | (field(guest, 17, 1) << 2) | (field(guest, 19, 1) << 4))
 }
 
-/// CB_COLORn_DCC_CONTROL to FDCC_CONTROL. Host colour surfaces stay uncompressed, so
-/// FDCC_ENABLE is never set; the other fields keep their meaning.
+/// The bits of gfx11's CB_COLORn_FDCC_CONTROL by the PS5 register that decides them:
+/// CB_COLORn_DCC_CONTROL the fields [`cb_color_fdcc_control`] gives, CB_COLORn_INFO's DCC_ENABLE
+/// the enable (FDCC_ENABLE [22], ENABLE_MAX_COMP_FRAG_OVERRIDE [26], and DCC_COMPRESS_DISABLE [23]
+/// of `APS5_AGC_COMPRESSION`), CB_COLORn_ATTRIB's NUM_SAMPLES the compressed fragments
+/// (MAX_COMP_FRAGS [29:27]). No two share a bit, so a write of one of the three is a
+/// read-modify-write of its own bits (CONTEXT_REG_RMW) and is right whatever the other two hold.
+/// A title that filters its writes sends them one at a time (`agc::cmd::ColorCompression`).
+pub const FDCC_OF_DCC_CONTROL: u32 = 0x000c_07fc;
+pub const FDCC_OF_INFO: u32 = 1 << 22 | 1 << 23 | 1 << 26;
+pub const FDCC_OF_ATTRIB: u32 = 7 << 27;
+
+/// CB_COLORn_DCC_CONTROL to FDCC_CONTROL without its enable: the block sizes [6:2], COLOR_TRANSFORM
+/// [8:7] and INDEPENDENT_64B_BLOCKS [9] keep their bits, INDEPENDENT_128B_BLOCKS [20] goes to
+/// [10]. Constants are encoded without the clear colour register gfx11 lacks, whatever the title
+/// asked: DISABLE_CONSTANT_ENCODE_REG [18] set and ENABLE_CONSTANT_ENCODE_REG_WRITE [19] clear
+/// (Mesa `ac_set_mutable_cb_surface_fields`); the two say nothing while DCC is off. The PS5
+/// enables DCC in CB_COLORn_INFO: [`fdcc_enabled`] is the value with the enable.
 pub fn cb_color_fdcc_control(guest: u32) -> Translated {
-    Ok((guest & 0x000c_03fc) | (field(guest, 20, 1) << 10))
+    const DISABLE_CONSTANT_ENCODE_REG: u32 = 1 << 18;
+    Ok((guest & 0x0000_03fc) | (field(guest, 20, 1) << 10) | DISABLE_CONSTANT_ENCODE_REG)
 }
 
-/// CB_COLORn_ATTRIB3: keep MIP0_DEPTH, META_LINEAR, RESOURCE_TYPE and DCC_PIPE_ALIGNED; drop
-/// FMASK_SW_MODE, CMASK_PIPE_ALIGNED and RESOURCE_LEVEL. COLOR_SW_MODE becomes the mode of the
-/// host-layout copy the target renders into (gfx11 has no 2D S modes).
-pub fn cb_color_attrib3(guest: u32) -> Translated {
-    use crate::amd::surface::tiling::{host_swizzle_mode, SurfaceUse};
-    const RESOURCE_TYPE_3D: u32 = 2;
-    let usage = if field(guest, 24, 2) == RESOURCE_TYPE_3D {
-        SurfaceUse::Volume
-    } else {
-        SurfaceUse::Thin2d
-    };
-    let mode = host_swizzle_mode(field(guest, 14, 5), usage);
-    Ok(replace(
-        guest & (0x1fff | (1 << 13) | (3 << 24) | (1 << 30)),
-        14,
-        5,
-        mode,
-    ))
+/// CB_COLORn_DCC_BASE for the title's DCC kept on the host (D112): the metadata at its guest
+/// address. Its low four bits are the pipe/bank XOR of the PS5's layout (the metadata is 4 KiB
+/// aligned); the host's layout has none, as for the surface itself.
+pub fn cb_color_dcc_base(guest: u32) -> u32 {
+    guest & !0xf
+}
+
+/// DCC as gfx11 turns it on, in the FDCC_CONTROL [`cb_color_fdcc_control`] gives for a target
+/// whose CB_COLORn_INFO has DCC_ENABLE: FDCC_ENABLE [22], and the compressed fragments named
+/// outright (ENABLE_MAX_COMP_FRAG_OVERRIDE [26], MAX_COMP_FRAGS [29:27]) as radv does from
+/// Phoenix2 on (Mesa `ac_set_mutable_cb_surface_fields`); `samples_log2` is CB_COLORn_ATTRIB's
+/// NUM_SAMPLES.
+pub fn fdcc_enabled(control: u32, samples_log2: u32) -> u32 {
+    const FDCC_ENABLE: u32 = 1 << 22;
+    const ENABLE_MAX_COMP_FRAG_OVERRIDE: u32 = 1 << 26;
+    control
+        | FDCC_ENABLE
+        | ENABLE_MAX_COMP_FRAG_OVERRIDE
+        | (u32::from(samples_log2 >= 2) << 27)
+        | Compression::get().color_blocks_off
 }
 
 /// The destination factor a source factor leaves in force: BOTH_SRC_ALPHA (11) and

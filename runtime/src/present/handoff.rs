@@ -1,14 +1,13 @@
 //! Shared handles and exact generation/frame metadata passed with the device-worker request.
 use super::{canvas::Canvas, d3d12::Footprint};
-use std::{
-    ptr,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// An NT handle this process owns, closed on drop.
+#[cfg(not(all(feature = "libdrm-amdgpu", target_os = "linux")))]
 #[derive(Debug, Eq, PartialEq)]
 pub struct NtHandle(usize);
 
+#[cfg(not(all(feature = "libdrm-amdgpu", target_os = "linux")))]
 impl NtHandle {
     /// A duplicate of the NT handle `handle` (a HANDLE value) that the new owner closes.
     #[cfg(all(feature = "wddm", target_os = "windows"))]
@@ -20,7 +19,7 @@ impl NtHandle {
         if handle == 0 {
             return Err(crate::Error::invalid("present: no NT handle to hand off"));
         }
-        let mut copy = ptr::null_mut();
+        let mut copy = std::ptr::null_mut();
         let duplicated = unsafe {
             DuplicateHandle(
                 GetCurrentProcess(),
@@ -54,6 +53,7 @@ impl NtHandle {
     }
 }
 
+#[cfg(not(all(feature = "libdrm-amdgpu", target_os = "linux")))]
 impl Drop for NtHandle {
     fn drop(&mut self) {
         #[cfg(all(feature = "wddm", target_os = "windows"))]
@@ -68,7 +68,7 @@ impl Drop for NtHandle {
 /// What the worker needs to convert flips for one presenter.
 #[derive(Debug)]
 pub struct NativeTarget {
-    /// The window (HWND) the presenter shows.
+    /// The window the presenter shows: the HWND, or the Wayland surface.
     pub window: usize,
     /// Distinct for every target posted in this process; a flip converted for one generation is
     /// only presented while the presenter still shows it.
@@ -77,9 +77,19 @@ pub struct NativeTarget {
     /// The slots' layout (offset 0, 256-byte row pitch).
     pub footprint: Footprint,
     /// Frame N goes to slot N mod `slots.len()`.
+    #[cfg(not(all(feature = "libdrm-amdgpu", target_os = "linux")))]
     pub slots: Vec<NtHandle>,
+    #[cfg(not(all(feature = "libdrm-amdgpu", target_os = "linux")))]
     pub ready: NtHandle,
+    #[cfg(not(all(feature = "libdrm-amdgpu", target_os = "linux")))]
     pub copied: NtHandle,
+    /// The slots' dma-bufs (D159). The compositor reads a slot after the implicit fence of the
+    /// conversion that wrote it and gives it back with `wl_buffer.release`: no shared fence.
+    #[cfg(all(feature = "libdrm-amdgpu", target_os = "linux"))]
+    pub slots: Vec<std::os::fd::OwnedFd>,
+    /// The presenter before this one lost its D3D12 device: the frames it did not copy never
+    /// will be, and its slots go without waiting for them.
+    pub replaces_lost: bool,
 }
 
 /// The exact buffers selected by VideoOut, and the presenter's exact frame/fence value.

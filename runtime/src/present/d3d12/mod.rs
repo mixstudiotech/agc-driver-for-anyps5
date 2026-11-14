@@ -8,7 +8,6 @@
 //! are plain data and build everywhere; the presenter needs the `wddm` feature on Windows.
 
 pub mod footprint;
-pub mod pattern;
 pub mod schedule;
 
 #[cfg(all(feature = "wddm", target_os = "windows"))]

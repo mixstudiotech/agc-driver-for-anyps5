@@ -16,31 +16,49 @@
 //! residency.queued(&residents, Submission::graphics(serial));
 //! ```
 //!
-//! A submission that renders into or samples host-layout copies of guest surfaces also calls
-//! [`GuestResidency::ensure_host_copy`] for each and passes the copy memory as a target. A run of
-//! submissions that all use the same memory passes [`GuestResidency::shared_targets`] instead of
-//! listing it each time.
+//! Every import is also mapped in the mirror window at guest VA + 2^40, where tiled surfaces
+//! are addressed in the host's layout. A guest range whose contents the host converts maps driver
+//! memory there instead ([`GuestResidency::detach_mirror`]); submissions hold it through
+//! [`GuestResidency::shared_targets`], which a run of submissions that all use the same memory
+//! passes instead of listing it each time.
 //!
-//! Everything runs on the thread that owns the device; like the device, residency is not `Send`.
+//! Residency runs on the thread that owns the device. Other threads can read its cached-window
+//! bitmap to decide whether a CPU write needs an APR cache rinse.
 
+mod imports;
 pub mod sparse;
+#[cfg(test)]
+#[path = "../../tests/unit/residency/mirror_lifetimes.rs"]
+mod mirror_lifetimes;
 #[cfg(all(feature = "wddm", target_os = "windows"))]
 mod wddm;
 
 #[cfg(all(feature = "wddm", target_os = "windows"))]
 pub use wddm::{guest_window_reserved, WddmWindow};
+#[cfg(all(feature = "libdrm-amdgpu", target_os = "linux"))]
+mod linux;
+#[cfg(all(feature = "libdrm-amdgpu", target_os = "linux"))]
+pub use linux::{LinuxWindow, SharedRuns};
+/// The guest window of this platform's device.
+#[cfg(all(feature = "wddm", target_os = "windows"))]
+pub type PlatformWindow = WddmWindow;
+#[cfg(all(feature = "libdrm-amdgpu", target_os = "linux"))]
+pub type PlatformWindow = LinuxWindow;
+pub use imports::{CachedWindows, ImportCache};
+use imports::{BackingRun, CacheWindowUsage, ImportPages, PhysicalPages};
 
 use crate::{
-    backend::va::{self, GUEST_PAGE_BYTES, HOST_COPY_OFFSET, IMPORT_WINDOW_BYTES},
+    backend::va::{self, GUEST_PAGE_BYTES, IMPORT_WINDOW_BYTES},
     types::AccessRange,
     Error, ErrorKind, Result,
 };
 use std::{
-    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque},
     ffi::c_void,
     fmt,
     ptr::NonNull,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 /// A range of guest addresses.
@@ -195,6 +213,8 @@ pub trait GuestMemory {
     /// is gone.
     fn unmap_import(&mut self, alias: NonNull<c_void>);
     fn import_pages(&self, alias: NonNull<c_void>, bytes: u64) -> Result<Vec<u64>>;
+    /// GL2 policies of the pieces of `range`, in address order. Unreported pages bypass GL2.
+    fn import_cache(&self, _range: GuestRange) -> Result<Vec<(GuestRange, ImportCache)>> { Ok(Vec::new()) }
     fn map_backing(&mut self, guest: u64, bytes: u64) -> Result<NonNull<c_void>>;
     fn unmap_backing(&mut self, alias: NonNull<c_void>);
 
@@ -202,6 +222,7 @@ pub trait GuestMemory {
     /// one range per allocation (the pieces of one allocation merged).
     fn gpu_ranges(&mut self, range: GuestRange) -> Vec<GuestRange>;
     fn collect_writes(&mut self, _address: u64, _bytes: u64) -> Result<u64> { Ok(0) }
+    fn write_generation(&self) -> u64 { 0 }
     fn unchanged_since(&mut self, _address: u64, _bytes: u64, _generation: u64) -> Result<bool> { Ok(false) }
     /// The pieces of `ranges` the CPU wrote after `since` (an earlier call's generation, or 0),
     /// collected once each, and the generation to pass next time; `None` when the callbacks do
@@ -209,6 +230,11 @@ pub trait GuestMemory {
     fn written_since(&mut self, _ranges: &[GuestRange], _since: u64) -> Result<Option<(u64, Vec<GuestRange>)>> { Ok(None) }
     /// Forgets the CPU writes to `range` made so far: what reads the range next already sees them.
     fn absorb_writes(&mut self, _range: GuestRange) {}
+    /// Event counter that advances whenever any clean/armed range is invalidated by a CPU write
+    /// or mapping change; `None` when unsupported by the host arena.
+    fn clean_write_generation(&self) -> Option<u64> { None }
+    /// Whether `[address, address + bytes)` is cached as armed & clean at the current event epoch.
+    fn is_range_clean(&mut self, _address: u64, _bytes: u64) -> bool { false }
 }
 
 /// The device that owns the guest window, as residency uses it.
@@ -228,6 +254,12 @@ pub trait ResidencyDevice {
     /// once, after its last one.
     fn settle_paging(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    /// Leaves that paging work to the GPU: the next batch on every queue waits for it there, and
+    /// nothing waits on the CPU (D153). Only for mappings that GPU work alone reads.
+    fn defer_paging(&mut self) -> Result<()> {
+        self.settle_paging()
     }
 
     /// This process's local segment group usage and budget.
@@ -252,7 +284,7 @@ pub trait ResidencyWindow {
     fn end(&self) -> u64;
     fn sparse_zero(&mut self, _device: &mut Self::Device, _range: GuestRange) -> Result<()> { Err(Error::unsupported("this window cannot map sparse holes")) }
 
-    /// Imports stable physical backing once, initially mapped at `guest`.
+    /// Imports stable physical backing with `cache`, initially mapped at `guest`.
     ///
     /// # Safety
     ///
@@ -265,42 +297,56 @@ pub trait ResidencyWindow {
         guest: u64,
         bytes: u64,
         alias: NonNull<c_void>,
+        cache: ImportCache,
     ) -> Result<()>;
 
     fn bind_backing(&mut self, device: &mut Self::Device, guest: u64, bytes: u64, id: u64, offset: u64) -> Result<()>;
     fn release_bindings(&mut self, device: &mut Self::Device, guest: u64, bytes: u64) -> Result<()>;
+    /// Retires the bindings of `[guest, guest + bytes)` as PRT pages that go (D153): the range
+    /// reads zero for later GPU work, the backings stay, and nothing waits for queued work.
+    fn release_bindings_zero(&mut self, device: &mut Self::Device, guest: u64, bytes: u64) -> Result<()> {
+        self.release_bindings(device, guest, bytes)
+    }
+    /// Cuts the binding that straddles `at` into two that map as it did.
+    fn split_binding(&mut self, _at: u64) {}
+    /// The physical backings the bindings of `[guest, guest + bytes)` map, each once.
+    fn binding_backings(&self, _guest: u64, _bytes: u64) -> Vec<u64> { Vec::new() }
+    /// Whether [`Self::release_bindings`] of `[guest, guest + bytes)` would find no queued
+    /// submission to wait for. Never blocks.
+    fn bindings_idle(&self, _guest: u64, _bytes: u64) -> bool { true }
     fn release_backing(&mut self, device: &mut Self::Device, id: u64) -> Result<()>;
     fn backing_at(&self, id: u64) -> Option<&Self::Import>;
 
-    /// Allocates device memory for host-layout copies at `[address, address + bytes)` of the
-    /// host-copy window: whole [`COPY_GRANULE_BYTES`] granules overlapping no other copy memory.
-    /// A window without a host-copy window refuses.
-    fn allocate_copy(
-        &mut self,
-        _device: &mut Self::Device,
-        address: u64,
-        bytes: u64,
-    ) -> Result<()> {
-        Err(Error::unsupported(format!(
-            "this guest window has no host-copy window for 0x{address:x}+0x{bytes:x}"
-        )))
+    /// Maps driver memory at the mirror of `[guest, guest + bytes)`: whole GPU pages no other
+    /// driver memory overlaps. A window without a mirror window refuses.
+    fn mirror_detach(&mut self, _device: &mut Self::Device, guest: u64, bytes: u64) -> Result<()> {
+        Err(Error::unsupported(format!("this guest window has no mirror window for 0x{guest:x}+0x{bytes:x}")))
     }
 
-    /// Waits for every submission that uses the copy memory starting at `address`, then frees it.
-    fn release_copy(&mut self, _device: &mut Self::Device, address: u64) -> Result<()> {
-        Err(Error::invalid(format!(
-            "no host copy starts at 0x{address:x}"
-        )))
+    /// Waits for every submission that uses the driver memory whose mirror starts at `guest`,
+    /// maps the mirror's aliases there again and frees the memory.
+    fn mirror_attach(&mut self, _device: &mut Self::Device, guest: u64) -> Result<()> {
+        Err(Error::invalid(format!("no driver memory is mapped at the mirror of 0x{guest:x}")))
     }
 
-    /// The copy memory that starts at `address`.
-    fn copy_at(&self, _address: u64) -> Option<&Self::Import> {
+    /// Checks the mirror's last GPU uses without blocking the submission thread.
+    fn mirror_idle(&self, _guest: u64) -> bool { true }
+
+    /// The driver memory whose mirror starts at `guest`.
+    fn mirror_memory(&self, _guest: u64) -> Option<&Self::Import> {
+        None
+    }
+
+    /// What a submission reaching `[guest, guest + bytes)` through the mirror holds, or `None`
+    /// when some of it maps nothing.
+    fn mirror_targets(&self, _guest: u64, _bytes: u64) -> Option<Vec<&Self::Import>> {
         None
     }
 }
 
-/// Host-copy memory is allocated in whole granules of this size: the alignment of device
-/// allocations at fixed GPU addresses.
+/// Host-copy memory of the earlier per-view copies is allocated in whole granules of this size,
+/// the alignment of device allocations at fixed GPU addresses
+/// ([`GuestResidency::ensure_host_copy`]).
 pub const COPY_GRANULE_BYTES: u64 = 64 << 10;
 
 /// Usage and budget of the local segment group for this process (D3DKMTQueryVideoMemoryInfo).
@@ -317,7 +363,8 @@ pub struct MemoryInfo {
     pub window_end: u64,
     pub imported_bytes: u64,
     pub imports: u64,
-    /// Host-layout copy memory, which counts against the import budget too.
+    /// Driver memory the mirror window maps in place of guest pages, which counts against the
+    /// import budget too, and its runs.
     pub host_copy_bytes: u64,
     pub host_copies: u64,
     pub import_budget: u64,
@@ -402,6 +449,7 @@ struct Import {
     bytes: u64,
     alias: NonNull<c_void>,
     backings: Vec<u64>,
+    cached: bool,
     incarnation: u64,
     /// The least-recently-used clock when a submission last used it.
     last_use: u64,
@@ -411,6 +459,9 @@ struct Import {
 
 struct PhysicalBacking {
     alias: NonNull<c_void>,
+    /// The original guest VA at which the allocation was imported.
+    address: u64,
+    cache: ImportCache,
     pages: Vec<u64>,
     last_use: u64,
 }
@@ -422,16 +473,22 @@ pub struct BindingStats {
     pub reused_bytes: u64,
     pub unmapped_bytes: u64,
     pub evicted_bytes: u64,
+    /// Imports made, and the time AnyPS5 took to make them and name their pages.
+    pub imports: u64,
+    pub aliasing: Duration,
+    /// The time the window took to import the new backings and map them.
+    pub importing: Duration,
 }
 
 impl PhysicalBacking {
     fn bytes(&self) -> u64 { self.pages.len() as u64 * GUEST_PAGE_BYTES }
 }
 
-/// One host-copy allocation and the guest surfaces whose copies it holds.
-struct HostCopy {
+/// A run of mirror pages mapped to driver memory, and the guest ranges it is held for: a run
+/// goes once the guest memory of all of them is gone, or the last lets it go.
+struct PrivateRun {
     bytes: u64,
-    surfaces: Vec<GuestRange>,
+    owners: Vec<GuestRange>,
 }
 
 /// The set [`GuestResidency::shared_targets`] last built, and the backings it holds.
@@ -448,6 +505,38 @@ struct RecentUse {
     tick: u64,
     /// The latest of them on each queue.
     last: BTreeMap<Queue, u64>,
+}
+
+/// A guest range AnyPS5 is changing the mapping of while the GPU keeps running
+/// ([`GuestResidency::release_retiring`]).
+#[derive(Clone, Copy)]
+struct Retiring {
+    range: GuestRange,
+    /// The mapping generation when its imports were released: the entry goes once the mapping
+    /// changed after that.
+    released: Option<u64>,
+    /// Imports released so far, one a step.
+    imports: u64,
+}
+
+/// What one import's release took: its GPU mapping change, with the wait for the paging queue,
+/// and AnyPS5's unmapping of its alias.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReleaseTimes {
+    pub bindings: Duration,
+    pub alias: Duration,
+}
+
+/// What one call of [`GuestResidency::release_retiring`] did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Retirement {
+    /// Nothing: GPU work still holds the range, for this reason.
+    Held(String),
+    /// One import went and more are still to go.
+    Step { times: ReleaseTimes },
+    /// The last went, `times` when this call released an import: how many imports and runs of
+    /// the mirror's driver memory went in all.
+    Done { released: u64, times: Option<ReleaseTimes> },
 }
 
 /// Where a piece of a submission's reach came from, for the refusal message.
@@ -467,16 +556,18 @@ pub struct GuestResidency<W: ResidencyWindow> {
     imports: BTreeMap<u64, Import>,
     imported_bytes: u64,
     backings: BTreeMap<u64, PhysicalBacking>,
-    physical_pages: HashMap<u64, (u64, u64)>,
+    physical_pages: PhysicalPages,
     backing_bytes: u64,
+    cached: CacheWindowUsage,
     next_backing: u64,
     binding_generation: u64,
     stats: BindingStats,
-    /// Host-layout copy memory by host address.
-    copies: BTreeMap<u64, HostCopy>,
-    copy_bytes: u64,
+    /// Runs of mirror pages mapped to driver memory, by guest address.
+    private: BTreeMap<u64, PrivateRun>,
+    private_bytes: u64,
+    mirror_generation: u64,
     /// The imports the last [`Self::prepare`] returned whose submission is not queued yet: room
-    /// for a host copy is never made by releasing them.
+    /// for driver memory is never made by releasing them.
     prepared: Option<Arc<[u64]>>,
     budget: u64,
     /// The least-recently-used clock: every queued submission advances it.
@@ -486,30 +577,49 @@ pub struct GuestResidency<W: ResidencyWindow> {
     shared: Option<SharedTargets<W::Targets>>,
     /// A run of submissions costs one record however much it uses; `None` once settled.
     recent: Option<RecentUse>,
+    computed: Option<Residents>,
+    /// The imports each queue's unfinished batches were prepared with, oldest first, with the
+    /// serial of the last batch that used each set: a queue has several batches in flight, and
+    /// consecutive batches usually share one set.
+    logical: BTreeMap<Queue, VecDeque<(u64, Arc<[u64]>)>>,
+    /// What AnyPS5 is changing the mapping of while the GPU runs (D148): submissions whose
+    /// programs compute their addresses leave it out once it is here.
+    retiring: Vec<Retiring>,
+    /// Parts of registered sparse ranges whose import went while the range stayed (a release
+    /// AnyPS5 asked for): the next sparse synchronization binds the ones still resident (D150).
+    /// Disjoint ranges, start to end, merged with their neighbours (D153).
+    sparse_lost: BTreeMap<u64, u64>,
 }
 
 impl<W: ResidencyWindow> GuestResidency<W> {
     /// Residency over a reserved guest window, with no callbacks yet ([`Self::set_memory`]).
     pub fn new(window: W, budget: u64) -> Self {
+        let cached = CacheWindowUsage::new(window.base(), window.end());
         Self {
             window,
             memory: None,
             imports: BTreeMap::new(),
             imported_bytes: 0,
             backings: BTreeMap::new(),
-            physical_pages: HashMap::new(),
+            physical_pages: PhysicalPages::new(),
             backing_bytes: 0,
+            cached,
             next_backing: 1,
             binding_generation: 0,
             stats: BindingStats::default(),
-            copies: BTreeMap::new(),
-            copy_bytes: 0,
+            private: BTreeMap::new(),
+            private_bytes: 0,
+            mirror_generation: 0,
             prepared: None,
             budget,
             tick: 0,
             sparse: sparse::SparseRegistry::default(),
             shared: None,
             recent: None,
+            computed: None,
+            logical: BTreeMap::new(),
+            retiring: Vec::new(),
+            sparse_lost: BTreeMap::new(),
         }
     }
 
@@ -532,20 +642,47 @@ impl<W: ResidencyWindow> GuestResidency<W> {
     pub fn take_binding_stats(&mut self) -> BindingStats { std::mem::take(&mut self.stats) }
     pub fn sparse_ranges(&self) -> Vec<GuestRange> { self.sparse.ranges() }
 
-    pub fn host_copy_bytes(&self) -> u64 {
-        self.copy_bytes
+    /// The cached import windows, published for the APR thread.
+    pub fn cached_windows(&self) -> Arc<CachedWindows> {
+        self.cached.windows.clone()
     }
 
+    /// Bytes of driver memory the mirror window maps in place of guest pages.
+    pub fn host_copy_bytes(&self) -> u64 {
+        self.private_bytes
+    }
+
+    /// Runs of driver memory in the mirror window.
     pub fn host_copy_count(&self) -> usize {
-        self.copies.len()
+        self.private.len()
     }
 
     pub fn imports_enabled(&self) -> bool {
         self.memory.is_some()
     }
 
+    /// The GL2 policy physical backing `id` was imported with.
+    #[cfg(feature = "capture")]
+    pub fn backing_cache(&self, id: u64) -> Option<ImportCache> {
+        self.backings.get(&id).map(|backing| backing.cache)
+    }
+
     pub fn collect_writes(&mut self, address: u64, bytes: u64) -> Result<u64> {
         match self.memory.as_mut() { Some(memory) => memory.collect_writes(address, bytes), None => Ok(0) }
+    }
+
+    pub fn write_generation(&self) -> u64 { self.memory.as_ref().map_or(0, |memory| memory.write_generation()) }
+
+    pub fn mapping_generation(&self) -> u64 { self.memory.as_ref().map_or(0, |memory| memory.mapping_generation()) }
+
+    pub fn mirror_generation(&self) -> u64 { self.mirror_generation }
+
+    pub fn clean_write_generation(&self) -> Option<u64> {
+        self.memory.as_ref().and_then(|memory| memory.clean_write_generation())
+    }
+
+    pub fn is_range_clean(&mut self, address: u64, bytes: u64) -> bool {
+        self.memory.as_mut().is_some_and(|memory| memory.is_range_clean(address, bytes))
     }
 
     pub fn written_since(&mut self, ranges: &[GuestRange], since: u64) -> Result<Option<(u64, Vec<GuestRange>)>> {
@@ -574,6 +711,7 @@ impl<W: ResidencyWindow> GuestResidency<W> {
                 self.imports.len()
             )));
         }
+        self.computed = None;
         self.memory = memory;
         Ok(())
     }
@@ -598,6 +736,27 @@ impl<W: ResidencyWindow> GuestResidency<W> {
             return Err(device_lost("no submission can be prepared"));
         }
         let mapping_generation = self.memory()?.mapping_generation();
+        // A range whose imports went stays left out until AnyPS5 has changed its mapping.
+        self.retiring.retain(|entry| entry.released.is_none_or(|at| at == mapping_generation));
+        if reach.computed_addresses {
+            if let Some(cached) = self.computed.as_ref().filter(|cached| cached.mapping_generation == mapping_generation && self.valid(cached)) {
+                let covered = reach.ranges.iter().all(|range| {
+                    let mut cursor = range.address;
+                    while cursor < range.end() {
+                        let Some((&start, import)) = self.imports.range(..=cursor).next_back() else { return false };
+                        if cursor >= start + import.bytes || cached.starts.binary_search(&start).is_err() { return false; }
+                        cursor = (start + import.bytes).min(range.end());
+                    }
+                    true
+                });
+                if covered {
+                    let mut residents = cached.clone();
+                    residents.imported = 0;
+                    self.prepared = Some(residents.starts.clone());
+                    return Ok(residents);
+                }
+            }
+        }
         let mut pieces = Vec::new();
         for &range in reach.ranges {
             if range.bytes != 0 {
@@ -608,10 +767,9 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         if reach.computed_addresses {
             let window =
                 GuestRange::new(self.window.base(), self.window.end() - self.window.base());
-            for allocation in self.memory()?.gpu_ranges(window) {
-                if let Some(inside) = allocation.intersection(window) {
-                    pieces.extend(window_pieces(inside).map(|piece| (piece, Origin::Computed)));
-                }
+            let visible = self.memory()?.gpu_ranges(window);
+            for inside in visible.into_iter().filter_map(|allocation| allocation.intersection(window)) {
+                self.outside_retiring(inside, |part| pieces.extend(window_pieces(part).map(|piece| (piece, Origin::Computed))));
             }
         }
         let mut used = BTreeSet::new();
@@ -625,10 +783,15 @@ impl<W: ResidencyWindow> GuestResidency<W> {
                 let window = window_of(gap.address);
                 let around = match visible.entry(window) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(
-                        self.memory()?
-                            .gpu_ranges(GuestRange::new(window, IMPORT_WINDOW_BYTES)),
-                    ),
+                    Entry::Vacant(entry) => {
+                        // An import never grows into what is being retired.
+                        let allocations = self.memory()?.gpu_ranges(GuestRange::new(window, IMPORT_WINDOW_BYTES));
+                        let mut kept = Vec::with_capacity(allocations.len());
+                        for allocation in allocations {
+                            self.outside_retiring(allocation, |part| kept.push(part));
+                        }
+                        entry.insert(kept)
+                    }
                 };
                 let mut import = self.extend(gap, around);
                 import = self.sparse.unregistered(import).into_iter().find(|range| range.address <= gap.address && range.end() >= gap.end()).ok_or_else(|| Error::invalid("ordinary import would cover a sparse hole"))?;
@@ -636,7 +799,7 @@ impl<W: ResidencyWindow> GuestResidency<W> {
                     .iter()
                     .map(|start| self.imports[start].bytes)
                     .sum::<u64>()
-                    + self.copy_bytes;
+                    + self.private_bytes;
                 if held + import.bytes > self.budget && held + gap.bytes <= self.budget {
                     import = gap;
                 }
@@ -645,7 +808,8 @@ impl<W: ResidencyWindow> GuestResidency<W> {
                 imported += 1;
             }
         }
-        device.settle_paging()?;
+        // The submission waits for the new mappings on the GPU (D153).
+        device.defer_paging()?;
         if self.memory()?.mapping_generation() != mapping_generation {
             return Err(Error::new(ErrorKind::Busy, "guest mappings changed during residency preparation"));
         }
@@ -658,6 +822,7 @@ impl<W: ResidencyWindow> GuestResidency<W> {
             binding_generation: self.binding_generation,
         };
         self.prepared = Some(residents.starts.clone());
+        if reach.computed_addresses { self.computed = Some(residents.clone()); }
         Ok(residents)
     }
 
@@ -669,33 +834,81 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         self.valid(residents) || residents.starts.iter().zip(residents.incarnations.iter()).all(|(start, incarnation)| self.imports.get(start).is_some_and(|import| import.incarnation == *incarnation))
     }
 
+    /// Holds `residents` for `queue`'s batch `serial` until [`Self::finish_logical`] sees it done.
+    pub fn retain_logical(&mut self, queue: Queue, serial: u64, residents: &Residents) -> Result<()> {
+        self.protect(residents)?;
+        let leases = self.logical.entry(queue).or_default();
+        match leases.back_mut() {
+            Some((last, starts)) if Arc::ptr_eq(starts, &residents.starts) || **starts == *residents.starts => *last = serial,
+            _ => leases.push_back((serial, residents.starts.clone())),
+        }
+        Ok(())
+    }
+
+    /// Ends the leases of `queue`'s batches up to serial `completed`.
+    pub fn finish_logical(&mut self, queue: Queue, completed: u64) {
+        let Some(leases) = self.logical.get_mut(&queue) else { return };
+        while leases.front().is_some_and(|&(serial, _)| serial <= completed) {
+            leases.pop_front();
+        }
+        if leases.is_empty() {
+            self.logical.remove(&queue);
+        }
+    }
+
+    fn logically_held(&self, start: u64) -> bool {
+        self.logical.values().flatten().any(|(_, starts)| starts.binary_search(&start).is_ok())
+    }
+
+    pub fn logically_used(&self, range: GuestRange) -> bool {
+        self.overlapping(range).iter().any(|&start| self.logically_held(start))
+    }
+
     pub fn protect(&mut self, residents: &Residents) -> Result<()> {
         if !self.bindings_match(residents) { return Err(Error::new(ErrorKind::Busy, "resident bindings changed before protection")); }
         self.prepared = Some(residents.starts.clone());
         Ok(())
     }
 
+    /// The backings to pass to the queue for `residents`. Fails if a binding was released
+    /// since [`Self::prepare`].
     pub fn targets(&self, residents: &Residents) -> Result<Vec<&W::Import>> {
         if !self.bindings_match(residents) {
             return Err(Error::new(ErrorKind::Busy, "resident bindings changed after preparation"));
         }
-        residents.backings.iter().map(|&id| self.window.backing_at(id).ok_or_else(|| Error::invalid("a resident physical backing is missing"))).collect()
+        let mut targets = Vec::with_capacity(residents.backings.len());
+        for &id in residents.backings.iter() {
+            targets.push(self.window.backing_at(id).ok_or_else(|| Error::invalid("a resident physical backing is missing"))?);
+        }
+        Ok(targets)
     }
 
-    /// What the submissions of `residents` pass to their queue as one: its backings, every host
-    /// copy and `others`. Built once, and again only when a copy comes or goes or `residents`
-    /// holds other backings: a segment then costs the same however much memory is resident.
-    /// Every host copy is in it, not just the ones a segment uses, as computed addresses can
-    /// reach any of them through descriptors in memory.
+    /// What the submissions of `residents` pass to their queue as one: its backings, all driver
+    /// memory of the mirror window and `others`. Built once, and again only when driver memory
+    /// comes or goes or `residents` holds other backings: a segment then costs the same however
+    /// much memory is resident. All the mirror's driver memory is in it, not just what a segment
+    /// uses, as computed addresses can reach any of it through descriptors in memory.
     pub fn shared_targets(&mut self, device: &W::Device, residents: &Residents, others: &[W::Import]) -> Result<&W::Targets> {
+        self.shared_targets_with(device, residents, &others.iter().collect::<Vec<_>>())
+    }
+
+    /// The device added a driver allocation to the set passed with every batch.
+    #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
+    pub(crate) fn driver_memory_changed(&mut self) {
+        self.shared = None;
+    }
+
+    /// [`Self::shared_targets`] with `others` from several owners (the engine's memory and the
+    /// surfaces' own).
+    pub fn shared_targets_with(&mut self, device: &W::Device, residents: &Residents, others: &[&W::Import]) -> Result<&W::Targets> {
         if !self.bindings_match(residents) {
             return Err(Error::new(ErrorKind::Busy, "resident bindings changed after preparation"));
         }
         let current = self.shared.as_ref().is_some_and(|shared| Arc::ptr_eq(&shared.backings, &residents.backings) || shared.backings == residents.backings);
         if !current {
             let mut targets = self.targets(residents)?;
-            for &start in self.copies.keys() {
-                targets.push(self.window.copy_at(start).ok_or_else(|| Error::invalid("a host copy's memory is missing"))?);
+            for &start in self.private.keys() {
+                targets.push(self.window.mirror_memory(start).ok_or_else(|| Error::invalid("the mirror's driver memory is missing"))?);
             }
             targets.extend(others);
             let built = self.window.share_targets(device, &targets)?;
@@ -733,94 +946,188 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         }
     }
 
-    /// The host-layout copy memory for the guest surface `[guest_base, guest_base + bytes)`: at
-    /// guest VA + 2^40 (`FINAL-REPORT.md` §2-D, [`va::HOST_COPY_OFFSET`]), in whole
-    /// [`COPY_GRANULE_BYTES`] granules, allocated on first use. Pass the allocations
-    /// [`Self::host_copies`] returns to the queue as targets.
+    /// Maps driver memory at the mirror of the guest range `owner` (rounded out to whole GPU
+    /// pages), held for `owner` until [`Self::attach_mirror`] lets it go or its guest memory is
+    /// released. Pages already mapped to driver memory are held for `owner` too. Returns the runs
+    /// it newly mapped: their contents are undefined, and the caller fills them through the
+    /// mirror before anything reads them there. A page that leaves the alias is copied whole.
     ///
-    /// Copy memory is a set of allocations that never overlap; a surface's copy may span several.
-    /// Surfaces whose copies share a granule (neighbours, and aliases of the same memory) share
-    /// its memory: only the granules no allocation covers yet are allocated, one allocation per
-    /// contiguous gap, so every surface keeps its copy at its fixed address and none moves.
-    ///
-    /// Copy memory counts against the import budget. Room is made as [`Self::prepare`] makes it,
-    /// except from the imports the last `prepare` returned for a submission not yet queued, and
-    /// never from copies: a copy may hold the only current contents of its surfaces, so neither
-    /// the budget nor [`Self::trim`] releases one. When a gap cannot be allocated, the gaps this
-    /// call allocated are freed again.
-    ///
-    /// An allocation is released once the guest memory of every surface it holds goes
-    /// ([`Self::release_range`]), by [`Self::release_host_copy`], or at [`Self::close`].
-    pub fn ensure_host_copy(
-        &mut self,
-        device: &mut W::Device,
-        guest_base: u64,
-        bytes: u64,
-    ) -> Result<()> {
+    /// The memory counts against the import budget. Room is made as [`Self::prepare`] makes it,
+    /// never from the imports of `owner` (the conversion reads them), of the guest ranges in
+    /// `reading` (what the caller's work not yet submitted reads, such as earlier conversions of
+    /// the same submission), the imports the last `prepare` returned for a submission not yet
+    /// queued, or other driver memory, which may hold the only current contents of what it was
+    /// made for. When a run cannot be made, the runs this call made are freed again.
+    pub fn detach_mirror(&mut self, device: &mut W::Device, owner: GuestRange, reading: &[GuestRange]) -> Result<Vec<GuestRange>> {
+        self.detach_span(device, owner, mirror_span(owner, va::MIRROR_PAGE_BYTES), reading)
+    }
+
+    fn detach_span(&mut self, device: &mut W::Device, owner: GuestRange, span: GuestRange, reading: &[GuestRange]) -> Result<Vec<GuestRange>> {
         if device.is_lost() {
-            return Err(device_lost("no host copy can be made"));
+            return Err(device_lost("no mirror memory can be made"));
         }
-        let surface = GuestRange::new(guest_base, bytes);
-        if bytes == 0 {
-            return Err(Error::invalid(format!(
-                "the host copy of guest surface {surface} is empty"
-            )));
+        if owner.bytes == 0 {
+            return Err(Error::invalid(format!("the mirror memory of guest range {owner} is empty")));
         }
-        self.check_inside(surface)?;
-        let span = copy_span(surface);
-        let mut allocated = Vec::new();
-        for gap in self.copy_gaps(span) {
-            let keep = BTreeSet::new();
-            let made = self.make_room(device, gap.bytes, &keep).and_then(|()| {
-                self.window
-                    .allocate_copy(device, gap.address, gap.bytes)
-                    .map_err(|error| {
-                        Error::new(
-                            error.kind,
-                            format!(
-                                "allocating the host copy {gap} of guest surface {surface} failed: {error}"
-                            ),
-                        )
-                    })
+        self.check_inside(owner)?;
+        let mut keep: BTreeSet<u64> = self.overlapping(span).into_iter().collect();
+        for &range in reading {
+            keep.extend(self.overlapping(range));
+        }
+        let mut made: Vec<GuestRange> = Vec::new();
+        for gap in self.private_gaps(span) {
+            let result = self.make_room(device, gap.bytes, &keep).and_then(|()| {
+                self.window.mirror_detach(device, gap.address, gap.bytes).map_err(|error| {
+                    Error::new(error.kind, format!("mapping driver memory at the mirror of {gap} for guest range {owner} failed: {error}"))
+                })
             });
-            if let Err(error) = made {
-                for start in allocated {
-                    self.release_copy(device, start)?;
+            if let Err(error) = result {
+                for run in made {
+                    self.release_run(device, run.address)?;
                 }
                 return Err(error);
             }
-            self.copies.insert(
-                gap.address,
-                HostCopy {
-                    bytes: gap.bytes,
-                    surfaces: Vec::new(),
-                },
-            );
+            self.private.insert(gap.address, PrivateRun { bytes: gap.bytes, owners: Vec::new() });
+            self.mirror_generation += 1;
             self.shared = None;
-            self.copy_bytes += gap.bytes;
-            allocated.push(gap.address);
+            self.private_bytes += gap.bytes;
+            made.push(gap);
         }
-        for start in self.copies_overlapping(span) {
-            if let Some(copy) = self.copies.get_mut(&start) {
-                if !copy.surfaces.contains(&surface) {
-                    copy.surfaces.push(surface);
+        for start in self.runs_overlapping(span) {
+            if let Some(run) = self.private.get_mut(&start) {
+                if !run.owners.contains(&owner) {
+                    run.owners.push(owner);
                 }
             }
         }
-        Ok(())
+        Ok(made)
     }
 
-    /// The host-copy allocations that together hold the copy of `[guest_base, guest_base +
-    /// bytes)`, by address, if every granule of it is allocated.
-    pub fn host_copies(&self, guest_base: u64, bytes: u64) -> Option<Vec<&W::Import>> {
-        let span = copy_span(GuestRange::new(guest_base, bytes.max(1)));
-        if !self.copy_gaps(span).is_empty() {
-            return None;
+    /// `owner` no longer holds the mirror's driver memory ([`Self::detach_mirror`]): runs no one
+    /// holds map the alias again and are freed, once no submission uses them. Returns their
+    /// bytes.
+    pub fn attach_mirror(&mut self, device: &mut W::Device, owner: GuestRange) -> Result<u64> {
+        let span = mirror_span(owner, va::MIRROR_PAGE_BYTES);
+        // Check every run before releasing any owners. A Busy retry retains the complete
+        // ownership set, and must leave the current layout mapped for older submissions.
+        if self.runs_overlapping(span).iter().any(|&start| {
+            let run = &self.private[&start];
+            run.owners.iter().all(|held| *held == owner) && !self.window.mirror_idle(start)
+        }) {
+            return Err(Error::new(ErrorKind::Busy, "the texture mirror is still used by queued GPU work"));
         }
-        self.copies_overlapping(span)
-            .into_iter()
-            .map(|start| self.window.copy_at(start))
-            .collect()
+        let mut released = 0;
+        for start in self.runs_overlapping(span) {
+            let run = self.private.get_mut(&start).expect("listed above");
+            run.owners.retain(|held| *held != owner);
+            if run.owners.is_empty() {
+                released += self.release_run(device, start)?;
+            }
+        }
+        Ok(released)
+    }
+
+    /// The mirror's driver memory held for `old` is held for `new` from now on: a copy whose
+    /// range changed while it keeps its pages ([`Self::detach_mirror`] then adds what `new`
+    /// reaches beyond them).
+    pub fn transfer_mirror(&mut self, old: GuestRange, new: GuestRange) {
+        for start in self.runs_overlapping(mirror_span(old, va::MIRROR_PAGE_BYTES)) {
+            let owners = &mut self.private.get_mut(&start).expect("listed above").owners;
+            if owners.contains(&new) {
+                owners.retain(|held| *held != old);
+            } else if let Some(held) = owners.iter_mut().find(|held| **held == old) {
+                *held = new;
+            }
+        }
+    }
+
+    pub fn mirror_idle(&self, range: GuestRange) -> bool {
+        self.runs_overlapping(mirror_span(range, va::MIRROR_PAGE_BYTES)).iter().all(|&start| self.window.mirror_idle(start))
+    }
+
+    /// Whether driver memory backs the mirror of all of `range`.
+    pub fn mirror_detached(&self, range: GuestRange) -> bool {
+        if range.bytes == 0 {
+            return false;
+        }
+        let span = mirror_span(range, va::MIRROR_PAGE_BYTES);
+        let first = self.private.range(..=span.address).next_back().map_or(span.address, |(&start, _)| start);
+        let mut cursor = span.address;
+        for (&start, run) in self.private.range(first..span.end()) {
+            let end = start + run.bytes;
+            if end <= cursor {
+                continue;
+            }
+            if start > cursor {
+                return false;
+            }
+            cursor = cursor.max(end);
+            if cursor >= span.end() {
+                return true;
+            }
+        }
+        cursor >= span.end()
+    }
+
+    /// Whether any mirror page reached by this range still uses driver-owned storage.
+    pub fn mirror_has_private(&self, range: GuestRange) -> bool {
+        range.bytes != 0 && !self.runs_overlapping(mirror_span(range, va::MIRROR_PAGE_BYTES)).is_empty()
+    }
+
+    /// What a submission that reaches `[guest_base, guest_base + bytes)` through the mirror
+    /// window holds: the driver memory there and the imports the mirror aliases. `None` when some
+    /// of it maps nothing.
+    pub fn mirror_targets(&self, guest_base: u64, bytes: u64) -> Option<Vec<&W::Import>> {
+        self.window.mirror_targets(guest_base, bytes)
+    }
+
+    /// Every run of the mirror's driver memory: what a submission whose programs compute their
+    /// addresses may reach.
+    pub fn mirror_memory(&self) -> Vec<&W::Import> {
+        self.private.keys().filter_map(|&start| self.window.mirror_memory(start)).collect()
+    }
+
+    /// The parts of the guest range `span` no driver memory backs the mirror of, by address.
+    fn private_gaps(&self, span: GuestRange) -> Vec<GuestRange> {
+        let mut gaps = Vec::new();
+        let mut cursor = span.address;
+        for start in self.runs_overlapping(span) {
+            if start > cursor {
+                gaps.push(GuestRange::new(cursor, start - cursor));
+            }
+            cursor = cursor.max(start + self.private[&start].bytes);
+        }
+        if cursor < span.end() {
+            gaps.push(GuestRange::new(cursor, span.end() - cursor));
+        }
+        gaps
+    }
+
+    /// The runs of driver memory that overlap the guest range `span`, by start.
+    fn runs_overlapping(&self, span: GuestRange) -> Vec<u64> {
+        let first = self.private.range(..=span.address).next_back().map_or(span.address, |(&start, _)| start);
+        self.private.range(first..span.end()).filter(|&(&start, run)| start + run.bytes > span.address).map(|(&start, _)| start).collect()
+    }
+
+    /// Frees the run of driver memory at `start` once no submission uses it. Returns its size.
+    fn release_run(&mut self, device: &mut W::Device, start: u64) -> Result<u64> {
+        if device.is_lost() {
+            return Err(device_lost(&format!("the mirror's driver memory at 0x{start:x} stays until process exit")));
+        }
+        self.shared = None;
+        if let Err(error) = self.window.mirror_attach(device, start) {
+            return Err(if device.is_lost() {
+                device_lost(&format!("releasing the mirror's driver memory at 0x{start:x}: {error}; it stays until process exit"))
+            } else {
+                error
+            });
+        }
+        let Some(run) = self.private.remove(&start) else {
+            return Ok(0);
+        };
+        self.mirror_generation += 1;
+        self.private_bytes -= run.bytes;
+        Ok(run.bytes)
     }
 
     /// The physical backings the imports of `[guest_base, guest_base + bytes)` map, when imports
@@ -836,59 +1143,94 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         ids.into_iter().map(|id| self.window.backing_at(id)).collect()
     }
 
-    /// Frees the host-copy memory of the surfaces whose copies hold guest address `guest_base`:
-    /// the allocation at that address and every allocation that holds part of one of its
-    /// surfaces, each with all its surfaces, once no submission uses it. Returns the bytes.
-    pub fn release_host_copy(&mut self, device: &mut W::Device, guest_base: u64) -> Result<u64> {
-        let [start] = *self
-            .copies_overlapping(copy_span(GuestRange::new(guest_base, 1)))
-            .as_slice()
-        else {
-            return Err(Error::invalid(format!(
-                "no host copy holds guest address 0x{guest_base:x}"
-            )));
-        };
-        let surfaces = self.copies[&start].surfaces.clone();
-        let starts: Vec<u64> = self
-            .copies
-            .iter()
-            .filter(|&(&other, copy)| {
-                other == start || copy.surfaces.iter().any(|s| surfaces.contains(s))
-            })
-            .map(|(&other, _)| other)
-            .collect();
-        let mut released = 0;
-        for start in starts {
-            released += self.release_copy(device, start)?;
-        }
-        Ok(released)
-    }
-
     /// Releases what AnyPS5 is changing the guest mapping of at `range` (`release_guest_range`,
-    /// §9.5): every import that overlaps it, and every host copy all of whose surfaces it
-    /// overlaps. Each waits for the submissions that use it and is destroyed, then an import's
-    /// alias is unmapped. Returns how many it released. On a lost device it releases nothing and
-    /// fails with `DeviceLost`: the imports and their aliases stay until process exit.
+    /// §9.5): every import that overlaps it, and every run of the mirror's driver memory all of
+    /// whose holders it overlaps. Each waits for the submissions that use it and is destroyed,
+    /// then an import's alias is unmapped. Returns how many it released. On a lost device it
+    /// releases nothing and fails with `DeviceLost`: the imports and their aliases stay until
+    /// process exit.
     pub fn release_range(&mut self, device: &mut W::Device, range: GuestRange) -> Result<u64> {
         let starts = self.overlapping(range);
+        if starts.iter().any(|&start| self.logically_held(start)) {
+            return Err(Error::new(ErrorKind::Busy, "guest range belongs to an unfinished logical submission"));
+        }
+        if !self.mirror_idle(range) {
+            return Err(Error::new(ErrorKind::Busy, "guest range has a texture mirror still used by queued GPU work"));
+        }
         for &start in &starts {
             self.release_import(device, start)?;
         }
         for sparse in self.sparse.overlaps(range) { self.window.sparse_zero(device, sparse)?; }
         let mut emptied = Vec::new();
-        for (&start, copy) in &mut self.copies {
-            let held = copy.surfaces.len();
-            // A surface only part of whose memory goes (a streamed mip) keeps its copy.
-            copy.surfaces
-                .retain(|surface| !(range.address <= surface.address && surface.end() <= range.end()));
-            if held != 0 && copy.surfaces.is_empty() {
+        for (&start, run) in &mut self.private {
+            let held = run.owners.len();
+            // What only part of whose memory goes (a streamed mip) keeps its memory.
+            run.owners.retain(|owner| !(range.address <= owner.address && owner.end() <= range.end()));
+            if held != 0 && run.owners.is_empty() {
                 emptied.push(start);
             }
         }
         for &start in &emptied {
-            self.release_copy(device, start)?;
+            self.release_run(device, start)?;
         }
         Ok((starts.len() + emptied.len()) as u64)
+    }
+
+    /// [`Self::release_range`] for what AnyPS5 is changing the mapping of while the GPU keeps
+    /// running (D148), a step at a time and never waiting for the GPU. Every submission whose
+    /// programs compute their addresses holds every import, so from now on they leave out what
+    /// lies inside `range`. Until the batches prepared before have finished and nothing queued
+    /// uses an import's pages, that import is `Held`. Each call looks only at the first import
+    /// still in the range and releases it, a GPU mapping change and a wait for the paging queue, so
+    /// that the caller's thread gets back to its queues between imports: a 233 MiB range released
+    /// in one go held the device thread 2.4 s, and a graphics batch waiting for a display slot ran
+    /// into the OS's timeout (B118). A call costs O(log n) besides that import's own work; looking
+    /// at every import of the range on every call made the release of a range of 14918 sparse
+    /// pages take 0.78 s a call (B118, run 14). An import that reaches past `range` is held by the
+    /// later batches too, so it goes only once no batch holds it. A run of the mirror's driver
+    /// memory there still goes only once no submission holds the mirror.
+    pub fn release_retiring(&mut self, device: &mut W::Device, range: GuestRange) -> Result<Retirement> {
+        let first = page_floor(range.address);
+        let range = GuestRange::new(first, page_ceil(range.end()) - first);
+        let index = match self.retiring.iter().position(|entry| entry.range == range) {
+            Some(index) => index,
+            None => {
+                self.retiring.push(Retiring { range, released: None, imports: 0 });
+                self.computed = None;
+                self.retiring.len() - 1
+            }
+        };
+        let mut times = None;
+        if let Some(start) = self.first_overlapping(range) {
+            let import = GuestRange::new(start, self.imports[&start].bytes);
+            if self.logically_held(start) {
+                return Ok(Retirement::Held(if import.address < range.address || import.end() > range.end() {
+                    format!("its import {import} reaches past it, so the batches prepared since hold the import too")
+                } else {
+                    "batches prepared before it went still hold its imports".to_string()
+                }));
+            }
+            if !self.window.bindings_idle(start, import.bytes) {
+                return Ok(Retirement::Held("queued GPU work still uses the physical pages of its imports".to_string()));
+            }
+            let step = self.release_import_timed(device, start)?.1;
+            self.retiring[index].imports += 1;
+            if self.first_overlapping(range).is_some() {
+                return Ok(Retirement::Step { times: step });
+            }
+            times = Some(step);
+        }
+        // The imports are gone: the mirror's driver memory and the sparse holes go as
+        // `release_range` lets them.
+        let runs = match self.release_range(device, range) {
+            Ok(runs) => runs,
+            Err(error) if error.kind == ErrorKind::Busy => return Ok(Retirement::Held(error.message)),
+            Err(error) => return Err(error),
+        };
+        let generation = self.memory()?.mapping_generation();
+        let entry = &mut self.retiring[index];
+        entry.released = Some(generation);
+        Ok(Retirement::Done { released: entry.imports + runs, times })
     }
 
     /// Releases least-recently-used imports, retired ones first, until at most `target_bytes`
@@ -915,8 +1257,8 @@ impl<W: ResidencyWindow> GuestResidency<W> {
             window_end: self.window.end(),
             imported_bytes: self.backing_bytes,
             imports: self.backings.len() as u64,
-            host_copy_bytes: self.copy_bytes,
-            host_copies: self.copies.len() as u64,
+            host_copy_bytes: self.private_bytes,
+            host_copies: self.private.len() as u64,
             import_budget: self.budget,
             local: device.local_memory()?,
             imports_enabled: self.memory.is_some(),
@@ -924,8 +1266,9 @@ impl<W: ResidencyWindow> GuestResidency<W> {
     }
 
     /// Teardown (`close`, §9.7): waits until the device is idle, drops the window, which frees it
-    /// and destroys every import and host copy, then unmaps every alias. Returns how many it
-    /// unmapped. On a lost device the aliases stay mapped and it fails with `DeviceLost`.
+    /// and destroys every import and all of the mirror's driver memory, then unmaps every alias.
+    /// Returns how many it unmapped. On a lost device the aliases stay mapped and it fails with
+    /// `DeviceLost`.
     pub fn close(self, device: &mut W::Device) -> Result<u64> {
         let idle = device.wait_idle();
         let Self {
@@ -992,58 +1335,28 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         Ok(())
     }
 
-    /// The parts of the host range `span` no host-copy allocation covers, by address.
-    fn copy_gaps(&self, span: GuestRange) -> Vec<GuestRange> {
-        let mut gaps = Vec::new();
-        let mut cursor = span.address;
-        for start in self.copies_overlapping(span) {
-            if start > cursor {
-                gaps.push(GuestRange::new(cursor, start - cursor));
+    /// Whether `range` is guest memory the title mapped GPU-visible all through (and so mapped at
+    /// the same address in this process).
+    pub fn guest_visible(&mut self, range: GuestRange) -> bool {
+        if !(self.window.base()..self.window.end()).contains(&range.address) {
+            return false;
+        }
+        let Ok(memory) = self.memory() else { return false };
+        let mut covered = range.address;
+        for part in memory.gpu_ranges(range) {
+            if part.address > covered {
+                break;
             }
-            cursor = cursor.max(start + self.copies[&start].bytes);
+            covered = covered.max(part.end());
         }
-        if cursor < span.end() {
-            gaps.push(GuestRange::new(cursor, span.end() - cursor));
-        }
-        gaps
+        covered >= range.end()
     }
 
-    /// The host copies that overlap the host range `span`, by start.
-    fn copies_overlapping(&self, span: GuestRange) -> Vec<u64> {
-        let first = self
-            .copies
-            .range(..=span.address)
-            .next_back()
-            .map_or(span.address, |(&start, _)| start);
-        self.copies
-            .range(first..span.end())
-            .filter(|&(&start, copy)| start + copy.bytes > span.address)
-            .map(|(&start, _)| start)
-            .collect()
-    }
-
-    /// Frees the host copy at `start` once no submission uses it. Returns its size.
-    fn release_copy(&mut self, device: &mut W::Device, start: u64) -> Result<u64> {
-        if device.is_lost() {
-            return Err(device_lost(&format!(
-                "the host copy at 0x{start:x} stays until process exit"
-            )));
-        }
-        self.shared = None;
-        if let Err(error) = self.window.release_copy(device, start) {
-            return Err(if device.is_lost() {
-                device_lost(&format!(
-                    "releasing the host copy at 0x{start:x}: {error}; it stays until process exit"
-                ))
-            } else {
-                error
-            });
-        }
-        let Some(copy) = self.copies.remove(&start) else {
-            return Ok(0);
-        };
-        self.copy_bytes -= copy.bytes;
-        Ok(copy.bytes)
+    /// Whether the GPU may write `range`: memory outside the guest window (the driver's and the
+    /// mirror), or guest memory the title mapped GPU-visible all through. Without installed guest
+    /// memory nothing can be told, and the answer is yes.
+    pub fn gpu_writable(&mut self, range: GuestRange) -> bool {
+        !(self.window.base()..self.window.end()).contains(&range.address) || self.memory.is_none() || self.guest_visible(range)
     }
 
     /// What the residency knows of guest `address`, for a GPU fault report: the import that
@@ -1085,6 +1398,14 @@ impl<W: ResidencyWindow> GuestResidency<W> {
     }
 
     /// The imports that overlap `range`, by start.
+    /// The start of the first import that overlaps `range`, in O(log n): imports never overlap one
+    /// another, so it is the last one starting at or below `range.address` if that one reaches
+    /// into the range, or else the first one starting inside it.
+    fn first_overlapping(&self, range: GuestRange) -> Option<u64> {
+        let below = self.imports.range(..=range.address).next_back().filter(|&(&start, import)| start + import.bytes > range.address);
+        below.or_else(|| self.imports.range(range.address..range.end()).next()).map(|(&start, _)| start)
+    }
+
     fn overlapping(&self, range: GuestRange) -> Vec<u64> {
         let first = self
             .imports
@@ -1096,6 +1417,12 @@ impl<W: ResidencyWindow> GuestResidency<W> {
             .filter(|&(&start, import)| start + import.bytes > range.address)
             .map(|(&start, _)| start)
             .collect()
+    }
+
+    /// The first part of `range` no import covers: what keeps [`Self::guest_backings`] from
+    /// naming its backings.
+    pub fn first_gap(&self, range: GuestRange) -> Option<GuestRange> {
+        self.gaps(range).into_iter().next()
     }
 
     /// The parts of `piece` no import covers.
@@ -1112,6 +1439,58 @@ impl<W: ResidencyWindow> GuestResidency<W> {
             gaps.push(GuestRange::new(cursor, piece.end() - cursor));
         }
         gaps
+    }
+
+    /// Whether pages of registered sparse ranges lost their import while staying registered
+    /// ([`Self::bind_lost_sparse`]).
+    pub fn sparse_lost(&self) -> bool {
+        !self.sparse_lost.is_empty()
+    }
+
+    /// Imports again the parts of registered sparse ranges whose import a release took while they
+    /// stayed resident (D150), `resident` giving the parts of a range that still are; the others
+    /// are forgotten. A run of them is one import a window (D153), and a part AnyPS5 is still
+    /// changing the mapping of waits for the next call. Returns the runs bound.
+    pub fn bind_lost_sparse(&mut self, device: &mut W::Device, resident: impl Fn(GuestRange) -> Vec<GuestRange>) -> Result<Vec<GuestRange>> {
+        let lost: Vec<GuestRange> = std::mem::take(&mut self.sparse_lost).into_iter().map(|(start, end)| GuestRange::new(start, end - start)).collect();
+        let mut bound = Vec::new();
+        for range in lost {
+            for registered in self.sparse.overlaps(range) {
+                for part in resident(registered) {
+                    bound.extend(self.bind_sparse_runs(device, part)?);
+                }
+            }
+        }
+        if !bound.is_empty() {
+            device.defer_paging()?;
+        }
+        Ok(bound)
+    }
+
+    /// Hands `each` the parts of `range` outside what is being retired
+    /// ([`Self::release_retiring`]), in address order: `range` itself, with no work, while nothing
+    /// is (the steady state). Otherwise O(parts × retiring ranges), both a handful.
+    fn outside_retiring(&self, range: GuestRange, mut each: impl FnMut(GuestRange)) {
+        if !self.retiring.iter().any(|entry| entry.range.address < range.end() && range.address < entry.range.end()) {
+            return each(range);
+        }
+        let mut parts = vec![range];
+        for cut in self.retiring.iter().map(|entry| entry.range) {
+            parts = parts
+                .into_iter()
+                .flat_map(|part| {
+                    if cut.end() <= part.address || part.end() <= cut.address {
+                        return [Some(part), None];
+                    }
+                    [
+                        (part.address < cut.address).then(|| GuestRange::new(part.address, cut.address - part.address)),
+                        (cut.end() < part.end()).then(|| GuestRange::new(cut.end(), part.end() - cut.end())),
+                    ]
+                })
+                .flatten()
+                .collect();
+        }
+        parts.into_iter().for_each(each);
     }
 
     /// `gap` grown to the GPU-visible allocation that holds it, inside its import window and up to
@@ -1143,22 +1522,25 @@ impl<W: ResidencyWindow> GuestResidency<W> {
     }
 
     /// Releases least-recently-used imports outside `keep` until `bytes` more fit the budget
-    /// beside the imports and host copies.
+    /// beside the imports and the mirror's driver memory. The uses of the last submissions are
+    /// settled only when something has to go: that walks every import they hold, and a texture
+    /// copy makes room for each run of mirror memory it maps (ETW trace-20261125-004937: 43% of
+    /// the device thread while the graphics queue had nothing to do).
     fn make_room(
         &mut self,
         device: &mut W::Device,
         bytes: u64,
         keep: &BTreeSet<u64>,
     ) -> Result<()> {
-        self.settle_uses();
-        while self.backing_bytes + self.copy_bytes + bytes > self.budget {
+        while self.backing_bytes + self.private_bytes + bytes > self.budget {
+            self.settle_uses();
             if self.evict_backing(device)?.is_some() { continue; }
             let Some(start) = self.least_recently_used(device, keep) else {
                 return Err(Error::new(
                     ErrorKind::System,
                     format!(
-                        "import budget exhausted: 0x{bytes:x} more bytes do not fit the budget of 0x{:x} beside 0x{:x} bytes of imports the submission uses and 0x{:x} bytes of host copies",
-                        self.budget, self.backing_bytes, self.copy_bytes
+                        "import budget exhausted: 0x{bytes:x} more bytes do not fit the budget of 0x{:x} beside 0x{:x} bytes of imports the submission uses and 0x{:x} bytes of the mirror's driver memory",
+                        self.budget, self.backing_bytes, self.private_bytes
                     ),
                 ));
             };
@@ -1173,7 +1555,7 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         let completed: BTreeMap<_, _> = self.imports.values().flat_map(|import| import.last.keys().copied()).map(|queue| (queue, device.completed(queue))).collect();
         self.imports
             .iter()
-            .filter(|&(start, _)| !keep.contains(start) && !self.prepared.as_ref().is_some_and(|starts| starts.binary_search(start).is_ok()) && !self.sparse.contains(GuestRange::new(*start, self.imports[start].bytes)))
+            .filter(|&(start, _)| !keep.contains(start) && !self.logically_held(*start) && !self.prepared.as_ref().is_some_and(|starts| starts.binary_search(start).is_ok()) && !self.sparse.contains(GuestRange::new(*start, self.imports[start].bytes)))
             .min_by_key(|&(&start, import)| {
                 let pending = import
                     .last
@@ -1192,18 +1574,19 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         self.window.release_backing(device, id)?;
         let backing = self.backings.remove(&id).expect("selected physical backing");
         let bytes = backing.bytes();
-        for page in &backing.pages {
-            if self.physical_pages.get(page).is_some_and(|(owner, _)| *owner == id) {
-                self.physical_pages.remove(page);
-            }
+        for &page in &backing.pages {
+            self.physical_pages.remove(&(page, backing.cache));
         }
         self.backing_bytes -= bytes;
         self.stats.evicted_bytes += bytes;
         self.memory()?.unmap_backing(backing.alias);
+        if backing.cache.uses_gl2() {
+            self.cached.release(backing.address);
+        }
         Ok(Some(bytes))
     }
 
-    /// Registers the guest binding, reuses cached physical pages, and imports only uncached runs.
+    /// Registers a guest binding, reusing physical pages already imported with its GL2 policy.
     fn make_import(
         &mut self,
         device: &mut W::Device,
@@ -1211,6 +1594,7 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         origin: Origin,
         keep: &BTreeSet<u64>,
     ) -> Result<u64> {
+        let began = Instant::now();
         let alias = self.memory()?.map_import(import.address, import.bytes).map_err(|why| {
             if why == ImportRefusal::NotGpuVisible && matches!(origin, Origin::Computed) {
                 Error::new(ErrorKind::Busy, format!("guest mapping changed while preparing {import}"))
@@ -1218,23 +1602,34 @@ impl<W: ResidencyWindow> GuestResidency<W> {
                 refused(import, origin, why)
             }
         })?;
-        let pages = match self.memory()?.import_pages(alias, import.bytes) {
+        let plan = (|| {
+            let memory = self.memory()?;
+            let pages = memory.import_pages(alias, import.bytes)?;
+            ImportPages::new(import, pages, &memory.import_cache(import)?)
+        })();
+        let pages = match plan {
             Ok(pages) => pages,
             Err(error) => { self.memory()?.unmap_import(alias); return Err(error); }
         };
-        let cached: BTreeSet<_> = pages.iter().filter_map(|page| self.physical_pages.get(page).map(|&(id, _)| id)).collect();
-        let needed = pages.iter().filter(|page| !self.physical_pages.contains_key(page)).copied().collect::<BTreeSet<_>>().len() as u64 * GUEST_PAGE_BYTES;
+        self.stats.imports += 1;
+        self.stats.aliasing += began.elapsed();
+        let (existing, needed) = pages.requirements(&self.physical_pages);
+        let cached = pages.uses_gl2();
         self.imports.insert(
             import.address,
             Import {
                 bytes: import.bytes,
                 alias,
-                backings: cached.into_iter().collect(),
+                backings: existing.into_iter().collect(),
+                cached,
                 incarnation: self.binding_generation + 1,
                 last_use: self.tick,
                 last: BTreeMap::new(),
             },
         );
+        if cached {
+            self.cached.retain(import.address);
+        }
         self.imported_bytes += import.bytes;
         self.binding_generation += 1;
         let mut keep = keep.clone();
@@ -1244,31 +1639,31 @@ impl<W: ResidencyWindow> GuestResidency<W> {
             let mut first = 0;
             while first < pages.len() {
                 let guest = import.address + first as u64 * GUEST_PAGE_BYTES;
-                let (id, offset, stop) = match self.physical_pages.get(&pages[first]).copied() {
-                    Some((id, offset)) => {
-                        let mut stop = first + 1;
-                        while stop < pages.len() && self.physical_pages.get(&pages[stop]) == Some(&(id, offset + (stop - first) as u64 * GUEST_PAGE_BYTES)) { stop += 1; }
+                let (id, offset, stop) = match pages.run(first, &self.physical_pages) {
+                    BackingRun::Reuse { stop, id, offset } => {
                         self.stats.reused_bytes += (stop - first) as u64 * GUEST_PAGE_BYTES;
                         (id, offset, stop)
                     }
-                    None => {
-                        let mut stop = first + 1;
-                        let mut distinct = BTreeSet::from([pages[first]]);
-                        while stop < pages.len() && !self.physical_pages.contains_key(&pages[stop]) && distinct.insert(pages[stop]) { stop += 1; }
+                    BackingRun::New { stop, cache } => {
                         let bytes = (stop - first) as u64 * GUEST_PAGE_BYTES;
                         let id = self.next_backing;
                         self.next_backing = id.checked_add(1).ok_or_else(|| Error::invalid("physical backing identity exhausted"))?;
+                        let began = Instant::now();
                         let backing_alias = self.memory()?.map_backing(guest, bytes)?;
                         // SAFETY: this independent CPU alias stays pinned across guest binding changes.
-                        if let Err(error) = unsafe { self.window.import_backing(device, id, guest, bytes, backing_alias) } {
+                        if let Err(error) = unsafe { self.window.import_backing(device, id, guest, bytes, backing_alias, cache) } {
                             if !device.is_lost() { self.memory()?.unmap_backing(backing_alias); }
                             return Err(error);
                         }
-                        let owned = pages[first..stop].to_vec();
+                        self.stats.importing += began.elapsed();
+                        let owned = pages.ids(first, stop);
                         for (index, &page) in owned.iter().enumerate() {
-                            self.physical_pages.entry(page).or_insert((id, index as u64 * GUEST_PAGE_BYTES));
+                            self.physical_pages.insert((page, cache), (id, index as u64 * GUEST_PAGE_BYTES));
                         }
-                        self.backings.insert(id, PhysicalBacking { alias: backing_alias, pages: owned, last_use: self.tick });
+                        self.backings.insert(id, PhysicalBacking { alias: backing_alias, address: guest, cache, pages: owned, last_use: self.tick });
+                        if cache.uses_gl2() {
+                            self.cached.retain(guest);
+                        }
                         self.backing_bytes += bytes;
                         self.stats.created += 1;
                         self.stats.imported_bytes += bytes;
@@ -1291,14 +1686,26 @@ impl<W: ResidencyWindow> GuestResidency<W> {
     /// §9.5 for one import: the window waits for its submissions and destroys it, then AnyPS5
     /// unmaps its alias. Returns its size.
     fn release_import(&mut self, device: &mut W::Device, start: u64) -> Result<u64> {
+        Ok(self.release_import_timed(device, start)?.0)
+    }
+
+    /// [`Self::release_import`], and what its parts took.
+    fn release_import_timed(&mut self, device: &mut W::Device, start: u64) -> Result<(u64, ReleaseTimes)> {
+        let mut times = ReleaseTimes::default();
+        if self.logically_held(start) {
+            return Err(Error::new(ErrorKind::Busy, "resident import belongs to an unfinished logical submission"));
+        }
         if device.is_lost() {
             return Err(device_lost(&format!(
                 "the guest import at 0x{start:x} and its alias stay until process exit"
             )));
         }
-        let Some(bytes) = self.imports.get(&start).map(|import| import.bytes) else { return Ok(0) };
+        let Some(bytes) = self.imports.get(&start).map(|import| import.bytes) else { return Ok((0, times)) };
         self.settle_uses();
-        if let Err(error) = self.window.release_bindings(device, start, bytes) {
+        let began = Instant::now();
+        let bound = self.window.release_bindings(device, start, bytes);
+        times.bindings = began.elapsed();
+        if let Err(error) = bound {
             return Err(if device.is_lost() {
                 device_lost(&format!(
                     "releasing the guest import at 0x{start:x}: {error}; it and its alias stay until process exit"
@@ -1311,15 +1718,23 @@ impl<W: ResidencyWindow> GuestResidency<W> {
             self.prepared = None;
         }
         let Some(import) = self.imports.remove(&start) else {
-            return Ok(0);
+            return Ok((0, times));
         };
+        if self.sparse.contains(GuestRange::new(start, import.bytes)) {
+            self.lose_sparse(GuestRange::new(start, import.bytes));
+        }
         self.binding_generation += 1;
         self.imported_bytes -= import.bytes;
         self.stats.unmapped_bytes += import.bytes;
         if let Some(memory) = self.memory.as_deref_mut() {
+            let began = Instant::now();
             memory.unmap_import(import.alias);
+            times.alias = began.elapsed();
         }
-        Ok(import.bytes)
+        if import.cached {
+            self.cached.release(start);
+        }
+        Ok((import.bytes, times))
     }
 }
 
@@ -1345,14 +1760,14 @@ fn window_of(address: u64) -> u64 {
     address & !(IMPORT_WINDOW_BYTES - 1)
 }
 
-/// The host range of `surface`'s copy at guest VA + 2^40, rounded out to whole granules.
-fn copy_span(surface: GuestRange) -> GuestRange {
-    let start = surface.address.saturating_add(HOST_COPY_OFFSET);
-    let end = start.saturating_add(surface.bytes);
-    let first = start & !(COPY_GRANULE_BYTES - 1);
-    let last = end
-        .checked_next_multiple_of(COPY_GRANULE_BYTES)
-        .unwrap_or(!(COPY_GRANULE_BYTES - 1));
+/// `range` rounded out to whole `granule`s (a power of two), whose mirror is mapped as one.
+fn mirror_span(range: GuestRange, granule: u64) -> GuestRange {
+    let first = range.address & !(granule - 1);
+    let last = range
+        .address
+        .saturating_add(range.bytes)
+        .checked_next_multiple_of(granule)
+        .unwrap_or(!(granule - 1));
     GuestRange::new(first, last - first)
 }
 

@@ -41,6 +41,17 @@ pub mod flag {
     pub const LANE_SELECT: u64 = 1 << 36;
     /// A VOP1/VOP2 instruction without a VOP3 (`_e64`) form.
     pub const NO_VOP3: u64 = 1 << 38;
+    /// Lowered code only: the instruction belongs to a sequence that depends on nothing but its
+    /// own operands, so equal sequences of one program can share a subroutine
+    /// ([`crate::encode::outline`]). `FOLD_HEAD` is on a sequence's first instruction.
+    pub const FOLD: u64 = 1 << 39;
+    pub const FOLD_HEAD: u64 = 1 << 40;
+    /// Lowered code only: a path that rarely runs (a report's slow path, a mip tail's slot).
+    /// `COLD_HEAD` is on its first instruction.
+    pub const COLD: u64 = 1 << 41;
+    pub const COLD_HEAD: u64 = 1 << 42;
+    /// Lowered code only: a call of one of the translation's own subroutines, or its return.
+    pub const SUBROUTINE: u64 = 1 << 43;
     pub const W64: u64 = D2 | S0_2 | S1_2 | S2_2;
 }
 
@@ -653,7 +664,9 @@ pub static SOPP: &[OpInfo] = &[
         D,
     ),
     e(0x1b, "s_endpgm_saved", END, S, o(0x31), o(0x31)),
-    e(0x1e, "s_endpgm_ordered_ps_done", END, S, o(0x32), N),
+    // gfx12 has no ordered-section end at `s_endpgm`: the wave's done export ends it, as on
+    // gfx11 (see `lowering::pops`), so the plain end remains.
+    e(0x1e, "s_endpgm_ordered_ps_done", END, S, o(0x32), o(0x30)),
     e(0x1f, "s_code_end", END, S, S, S),
     e(0x20, "s_inst_prefetch", 0, S, D, D),
     e(0x21, "s_clause", 0, S, D, D),

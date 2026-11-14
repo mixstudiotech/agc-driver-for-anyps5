@@ -4,9 +4,11 @@
 //! guest GDS access becomes a global memory access to a buffer the runtime owns: guest GDS byte
 //! `i` is buffer byte `i`. GDS addresses wrap at [`GDS_BYTES`].
 //!
-//! - Loads, stores and 32-bit integer atomics address `(vaddr + offset) mod GDS_BYTES`. Loads
-//!   bypass the vector caches and atomics run at the L2, so every wave of the device sees the
-//!   same data, as with GDS.
+//! - Loads, stores and 32-bit integer atomics address `(M0[31:16] + vaddr + offset) mod
+//!   GDS_BYTES`: M0 holds the base and the size of the range a program may use, and a title's
+//!   programs address their range from zero. Loads bypass the vector caches and atomics run at
+//!   the L2, so every wave of the device sees the same data, as with GDS. M0's size (`M0[15:0]`)
+//!   is not checked.
 //! - `ds_append` and `ds_consume` add or subtract the number of active lanes at
 //!   `(M0[31:16] + offset) mod GDS_BYTES` with one atomic, and every active lane gets the
 //!   counter's previous value. M0's size (`M0[15:0]`) is not checked.

@@ -673,6 +673,17 @@ impl Instruction {
         !self.has_flag(flag::BRANCH | flag::END | flag::JUMP)
     }
 
+    /// A call of one of the translation's own subroutines ([`crate::encode::outline`]): control
+    /// comes back to the next instruction.
+    pub fn is_host_call(&self) -> bool {
+        self.family == InstructionFamily::Sopk && self.has_flag(flag::SUBROUTINE)
+    }
+
+    /// The return of one of the translation's own subroutines.
+    pub fn is_host_return(&self) -> bool {
+        self.family == InstructionFamily::Sop1 && self.has_flag(flag::SUBROUTINE)
+    }
+
     pub fn mnemonic(&self) -> String {
         opcodes::mnemonic(self.family, self.opcode)
     }
@@ -1066,6 +1077,9 @@ pub struct BufferFill {
     pub buffer: u8,
     /// The first of the four consecutive user SGPRs that hold the record stored.
     pub value: u8,
+    /// The SGPR with the group's index along x: thread `v0` of group `g` fills record
+    /// `(g << 6) + v0`.
+    pub group: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -1101,6 +1115,9 @@ pub enum DescriptorAccess {
 /// Where a descriptor came from.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum DescriptorSource {
+    /// Known words whose address was derived from a guest PC. This does not by itself prove
+    /// the referenced memory immutable or captured; the runtime must supply that extent.
+    Inline { words: Vec<u32> },
     /// Still the wave's input: user SGPRs `s[first..first + dword_count]` (user data starts at
     /// s8 in merged vertex programs).
     UserSgprs { first: u8 },
@@ -1141,63 +1158,6 @@ pub enum AddressForm {
     Pointer,
     /// A V#, whose base address is the address, as `s_buffer_load_dword*` takes it.
     Buffer,
-}
-
-impl AddressForm {
-    /// The address held in a pointer's two dwords or a V#'s first two.
-    pub fn address(self, lo: u32, hi: u32) -> u64 {
-        let hi = match self {
-            Self::Pointer => hi,
-            Self::Buffer => hi & 0xffff,
-        };
-        (u64::from(hi) << 32) | u64::from(lo)
-    }
-}
-
-impl DescriptorTable {
-    /// The descriptor's guest address: `sgpr(n)` gives the wave's input SGPR n (user data) and
-    /// `read(address)` two dwords of guest memory. Scalar loads ignore the low two address
-    /// bits, and so does this.
-    pub fn address(
-        &self,
-        sgpr: impl Fn(u8) -> u32,
-        read: impl FnMut(u64) -> Option<[u32; 2]>,
-    ) -> Option<u64> {
-        self.resolve_address(sgpr, read, false)
-    }
-
-    /// For optional host inspection: an unbound root or link is absent, even when adding
-    /// its offset would produce a nonzero address. This does not change shader addressing.
-    pub fn bound_address(
-        &self,
-        sgpr: impl Fn(u8) -> u32,
-        read: impl FnMut(u64) -> Option<[u32; 2]>,
-    ) -> Option<u64> {
-        self.resolve_address(sgpr, read, true)
-    }
-
-    fn resolve_address(
-        &self,
-        sgpr: impl Fn(u8) -> u32,
-        mut read: impl FnMut(u64) -> Option<[u32; 2]>,
-        bound: bool,
-    ) -> Option<u64> {
-        let at = |address: u64, offset: i64| address.wrapping_add(offset as u64) & !3;
-        let mut address = self
-            .root_form
-            .address(sgpr(self.root), sgpr(self.root.wrapping_add(1)));
-        for link in &self.links {
-            if bound && address == 0 {
-                return None;
-            }
-            let [lo, hi] = read(at(address, link.offset))?;
-            address = link.form.address(lo, hi);
-        }
-        if bound && address == 0 {
-            return None;
-        }
-        Some(at(address, self.offset))
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]

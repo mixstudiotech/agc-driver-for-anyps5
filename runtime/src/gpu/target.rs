@@ -34,10 +34,11 @@ pub fn host_target(identity: &crate::AdapterIdentity) -> TargetIsa {
     target_for_gfx_ip(gfx_ip_for_device(identity.vendor_id, identity.device_id))
 }
 
-/// The target for an opened amdgpu device, from the GFX IP version the kernel reports (the
-/// stepping is not reported and does not change the target).
+/// The target for an opened amdgpu device, from the GC version IP discovery reports, else by
+/// PCI ID. Not from the GFX IP block version: that is 11.0 for every gfx11 part, the 8060S
+/// (gfx1151) included.
 #[cfg(feature = "libdrm-amdgpu")]
 pub fn host_target(identity: &crate::AdapterIdentity) -> TargetIsa {
-    let (major, minor) = identity.gfx_ip;
-    target_for_gfx_ip((major != 0).then_some((major, minor, 0)))
+    let discovered = Some(identity.gc_ip).filter(|&(major, ..)| major != 0);
+    target_for_gfx_ip(discovered.or_else(|| gfx_ip_for_device(identity.vendor_id, identity.device_id)))
 }

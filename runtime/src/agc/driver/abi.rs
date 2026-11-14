@@ -1,4 +1,4 @@
-//! The libSceAgcDriver exports (PLAN P3.4 step 3f, decisions D15, D21): the guest's
+//! The libSceAgcDriver exports: the guest's
 //! `sceAgcDriver*` functions in the guest's convention, and the `AgcDriver*` interface of
 //! AnyPS5's other modules in the host's (`AgcDriver.h`). Debug and tooling services AnyPS5 has no
 //! implementation of answer as the C++ module did; a failure the C++ module would have thrown is
@@ -9,9 +9,10 @@ use super::interface::{self, result, DisplayBuffer, Error, FlipInfo, HostDisplay
 use super::present::{Frame, Presentation};
 use super::Driver;
 use crate::agc::abi::report;
+use crate::agc::diag::{CallCapture, CallDetail, Recorder, SubmittedBuffer};
 use crate::agc::workloads;
 use crate::agc_export;
-use crate::agc::target::{Kind, Notice, Op};
+use crate::agc::target::{Kind, Notice, Op, Queue};
 use std::ffi::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,8 +87,6 @@ impl Call {
         if dwords == 0 {
             return 0;
         }
-        let family = if queue == GRAPHICS_QUEUE { crate::agc::target::Queue::Graphics } else { crate::agc::target::Queue::Compute };
-        crate::agc::abi::agc().recordings.with_recording_at(address as u64, |recording| recording.recorder.submitted(family));
         match host.service.submit(queue, address as u64, dwords) {
             Ok(()) => 0,
             Err(failure) => self.fail(failure),
@@ -99,8 +98,10 @@ impl Call {
     unsafe fn submit_packet(&self, queue: u32, packet: *const Packet) -> i32 {
         // SAFETY: the caller's contract.
         let Some(packet) = (unsafe { packet.as_ref() }) else {
+            Recorder::submit(self.0, Some(queue), 0, true, []);
             return self.fail(Failure::new(result::INVALID, "null packet"));
         };
+        Recorder::submit(self.0, Some(queue), packet.flags, true, [SubmittedBuffer { address: packet.address as u64, dwords: packet.dwords }]);
         if packet.flags != 0 {
             return self.fail(Failure::new(result::INVALID, "nonzero submission flags are not implemented"));
         }
@@ -112,13 +113,16 @@ impl Call {
     /// The arrays hold `count` entries.
     unsafe fn submit_many(&self, queue: u32, addresses: *const *const u32, sizes: *const u32, count: u32) -> i32 {
         if count == 0 {
+            Recorder::submit(self.0, Some(queue), 0, true, []);
             return 0;
         }
         if count > MAX_MULTI_SUBMIT || addresses.is_null() || sizes.is_null() {
+            Recorder::submit(self.0, Some(queue), 0, true, []);
             return self.fail(Failure::new(result::INVALID, "invalid multi-submit arrays"));
         }
         // SAFETY: the caller's contract.
         let (addresses, sizes) = unsafe { (std::slice::from_raw_parts(addresses, count as usize), std::slice::from_raw_parts(sizes, count as usize)) };
+        Recorder::submit(self.0, Some(queue), 0, true, addresses.iter().zip(sizes).map(|(&address, &dwords)| SubmittedBuffer { address: address as u64, dwords }));
         for (&address, &dwords) in addresses.iter().zip(sizes) {
             if dwords != 0 && address.is_null() {
                 return self.fail(Failure::new(result::INVALID, "null multi-submit command buffer"));
@@ -136,6 +140,7 @@ impl Call {
         if (FIRST_COMPUTE_QUEUE..end).contains(&queue) {
             Ok(())
         } else {
+            Recorder::submit(self.0, Some(queue), 0, true, []);
             Err(self.fail(Failure::new(result::INVALID, format!("unsupported compute queue 0x{queue:x}"))))
         }
     }
@@ -199,7 +204,7 @@ agc_export! { fn sceAgcDriverSubmitAcb(queue: u32, packet: *const Packet) -> i32
 agc_export! { fn sceAgcDriverSubmitMultiAcbs(queue: u32, addresses: *const *const u32, sizes: *const u32, count: u32) -> i32 {
     let call = Call("sceAgcDriverSubmitMultiAcbs");
     if count == 0 {
-        return 0;
+        return unsafe { call.submit_many(queue, addresses, sizes, count) };
     }
     match call.compute_queue(queue, MULTI_COMPUTE_QUEUE_END) {
         Ok(()) => unsafe { call.submit_many(queue, addresses, sizes, count) },
@@ -209,6 +214,7 @@ agc_export! { fn sceAgcDriverSubmitMultiAcbs(queue: u32, addresses: *const *cons
 agc_export! { fn sceAgcDriverSubmitCommandBuffer(context: *const c_void, packet: *const Packet) -> i32 {
     let call = Call("sceAgcDriverSubmitCommandBuffer");
     if context.is_null() || packet.is_null() {
+        Recorder::submit(call.0, None, 0, true, []);
         return EINVAL_16;
     }
     match unsafe { call.context_queue(context) } {
@@ -219,9 +225,11 @@ agc_export! { fn sceAgcDriverSubmitCommandBuffer(context: *const c_void, packet:
 agc_export! { fn sceAgcDriverSubmitMultiCommandBuffers(context: *const c_void, addresses: *const *const u32, sizes: *const u32, count: u32) -> i32 {
     let call = Call("sceAgcDriverSubmitMultiCommandBuffers");
     if count == 0 {
+        Recorder::submit(call.0, None, 0, true, []);
         return 0;
     }
     if context.is_null() || addresses.is_null() || sizes.is_null() {
+        Recorder::submit(call.0, None, 0, true, []);
         return EINVAL_16;
     }
     match unsafe { call.context_queue(context) } {
@@ -238,6 +246,7 @@ pub const SUBMISSIONS: &[&str] = &[
 
 agc_export! { fn sceAgcDriverAddEqEvent(queue: i64, id: i32, udata: *mut c_void) -> i32 {
     let call = Call("sceAgcDriverAddEqEvent");
+    Recorder::add_eq_event(queue, id, udata as u64);
     if id < 0 {
         return call.fail(Failure::new(result::INVALID, "negative event id"));
     }
@@ -314,16 +323,30 @@ agc_export! { fn sceAgcDriverGetResourceRegistrationMaxNameLength(length: *mut u
     if length.is_null() {
         return Call("sceAgcDriverGetResourceRegistrationMaxNameLength").fail(Failure::new(result::INVALID, "null output"));
     }
-    unsafe { *length = 0xfc };
-    0
+    RESOURCES_UNAVAILABLE
 } }
 agc_export! { fn sceAgcDriverQueryResourceRegistrationUserMemoryRequirements(bytes: *mut u64) -> i32 {
     if bytes.is_null() {
         return EINVAL;
     }
-    unsafe { *bytes = 0x4000 };
-    0
+    // With PA Debug off, SDK samples skip registration only when this first query
+    // reports NO_PA_DEBUG. Advertising storage would make registerOwner fail later.
+    RESOURCES_UNAVAILABLE
 } }
+#[cfg(test)]
+#[test]
+fn resource_registration_query_reports_pa_debug_off_before_allocation() {
+    let mut bytes = u64::MAX;
+    let mut length = u32::MAX;
+    // SAFETY: each output points to a live, correctly sized variable.
+    unsafe {
+        assert_eq!(sceAgcDriverQueryResourceRegistrationUserMemoryRequirements(&mut bytes), RESOURCES_UNAVAILABLE);
+        assert_eq!(sceAgcDriverGetResourceRegistrationMaxNameLength(&mut length), RESOURCES_UNAVAILABLE);
+        assert_eq!(sceAgcDriverInitResourceRegistration(), RESOURCES_UNAVAILABLE);
+    }
+    assert_eq!((bytes, length), (u64::MAX, u32::MAX));
+}
+
 agc_export! { fn sceAgcDriverGetCoredumpAddress() -> *mut c_void {
     std::ptr::null_mut()
 } }
@@ -352,7 +375,7 @@ const TOOL_MEMORY_RANGE_BYTES: usize = 12;
 /// The exports with arguments that need looking at.
 pub const STATE: &[&str] = &[
     "sceAgcDriverRegisterWorkloadStream", "sceAgcDriverUnregisterWorkloadStream", "sceAgcDriverSetTFRing", "sceAgcDriverGetTFRing",
-    "sceAgcDriverGetResourceRegistrationMaxNameLength", "sceAgcDriverQueryResourceRegistrationUserMemoryRequirements",
+    "sceAgcDriverSetHsOffchipParam", "sceAgcDriverGetResourceRegistrationMaxNameLength", "sceAgcDriverQueryResourceRegistrationUserMemoryRequirements",
     "sceAgcDriverGetCoredumpAddress", "sceAgcDriverGetCoredumpMode", "sceAgcDriverAllocateToolMemoryForGpuReset",
     "sceAgcDriverGetAllocatedToolMemoryForGpuReset",
 ];
@@ -378,31 +401,39 @@ agc_export! { fn sceAgcDriverUserDataGetPacketSize(bytes: u32) -> u32 { user_dat
 
 /// Dwords a command of `kind` takes; 0, reported, when the target has no form for it.
 fn footprint(kind: Kind, function: &str) -> u32 {
-    crate::agc::abi::agc().target.footprint(kind).unwrap_or_else(|error| {
+    // The flip and the rendering wait are recorded on graphics command buffers.
+    crate::agc::cmd::Encoders::get().and_then(|encoders| encoders.encoder().bound(kind, Queue::Graphics)).unwrap_or_else(|error| {
         report(function, &error.message);
         0
     })
 }
 
 /// Thread-trace user data the host has no use for: the footprint is NOPs.
-unsafe fn user_data_nops(commands: *mut u32, data: *const c_void, bytes: u32) -> u32 {
+unsafe fn user_data_nops(function: &str, commands: *mut u32, async_compute: u32, value: u32, data: *const c_void, bytes: u32) -> u32 {
     let dwords = if data.is_null() || bytes == 0 { 3 } else { user_data_dwords(bytes) };
     // SAFETY: the title reserved the size `sceAgcDriverUserDataGetPacketSize` reported.
-    crate::agc::abi::agc().target.fill(unsafe { std::slice::from_raw_parts_mut(commands, dwords as usize) });
-    dwords
+    let out = unsafe { std::slice::from_raw_parts_mut(commands, dwords as usize) };
+    let op = Op::Nop { dwords, payload: None };
+    let capture = CallCapture::packet(function, Queue::Any, out, &op, || CallDetail::user_data(async_compute, value, data, bytes));
+    let encoded = crate::agc::cmd::Encoders::get().and_then(|encoders| encoders.encoder().write(&op, Queue::Any, out));
+    CallCapture::finish(capture, out, encoded.is_ok());
+    match encoded {
+        Ok(()) => dwords,
+        Err(error) => { report("sceAgcDriverUserDataWritePacket", &error.message); 0 }
+    }
 }
 
-agc_export! { fn sceAgcDriverUserDataWritePacket(commands: *mut u32, _async_compute: u32, _value: u32, data: *const c_void, bytes: u32) -> u32 {
-    unsafe { user_data_nops(commands, data, bytes) }
+agc_export! { fn sceAgcDriverUserDataWritePacket(commands: *mut u32, async_compute: u32, value: u32, data: *const c_void, bytes: u32) -> u32 {
+    unsafe { user_data_nops("sceAgcDriverUserDataWritePacket", commands, async_compute, value, data, bytes) }
 } }
-agc_export! { fn sceAgcDriverUserDataWritePopMarker(commands: *mut u32, _async_compute: u32) -> u32 {
-    unsafe { user_data_nops(commands, std::ptr::null(), 0) }
+agc_export! { fn sceAgcDriverUserDataWritePopMarker(commands: *mut u32, async_compute: u32) -> u32 {
+    unsafe { user_data_nops("sceAgcDriverUserDataWritePopMarker", commands, async_compute, 0, std::ptr::null(), 0) }
 } }
-agc_export! { fn sceAgcDriverUserDataWritePushMarker(commands: *mut u32, _async_compute: u32, name: *const c_char, bytes: u32, _color: u32) -> u32 {
-    unsafe { user_data_nops(commands, name.cast(), bytes) }
+agc_export! { fn sceAgcDriverUserDataWritePushMarker(commands: *mut u32, async_compute: u32, name: *const c_char, bytes: u32, color: u32) -> u32 {
+    unsafe { user_data_nops("sceAgcDriverUserDataWritePushMarker", commands, async_compute, color, name.cast(), bytes) }
 } }
-agc_export! { fn sceAgcDriverUserDataWriteSetMarker(commands: *mut u32, _async_compute: u32, name: *const c_char, bytes: u32, _color: u32) -> u32 {
-    unsafe { user_data_nops(commands, name.cast(), bytes) }
+agc_export! { fn sceAgcDriverUserDataWriteSetMarker(commands: *mut u32, async_compute: u32, name: *const c_char, bytes: u32, color: u32) -> u32 {
+    unsafe { user_data_nops("sceAgcDriverUserDataWriteSetMarker", commands, async_compute, color, name.cast(), bytes) }
 } }
 agc_export! { fn sceAgcDriverNopDataWritePacket(destination: *mut u32, address: u32, data: *const u8, bytes: u32) -> i32 {
     let total = (bytes as usize).div_ceil(4) + 2;
@@ -415,7 +446,10 @@ agc_export! { fn sceAgcDriverNopDataWritePacket(destination: *mut u32, address: 
         unsafe { std::ptr::copy_nonoverlapping(data, body[1..].as_mut_ptr().cast::<u8>(), bytes as usize) };
     }
     let nop = Op::Nop { dwords: total as u32, payload: Some(&body) };
-    if let Err(error) = crate::agc::abi::agc().write_packet(&nop, packet) {
+    let capture = CallCapture::packet("sceAgcDriverNopDataWritePacket", Queue::Any, packet, &nop, || CallDetail::NopData { data: data as u64, bytes });
+    let encoded = crate::agc::cmd::Encoders::get().and_then(|encoders| encoders.encoder().write(&nop, Queue::Any, packet));
+    CallCapture::finish(capture, packet, encoded.is_ok());
+    if let Err(error) = encoded {
         report("sceAgcDriverNopDataWritePacket", &error.message);
         return 0;
     }
@@ -431,7 +465,10 @@ agc_export! { fn sceAgcDriverWaitUntilSafeForRendering(command: *mut *mut u32, c
     // SAFETY: the title passes its cursor, with `capacity` dwords behind it.
     let out = unsafe { std::slice::from_raw_parts_mut(*command, dwords as usize) };
     let wait = Op::Notice(Notice::WaitFlipDone { video_out: handle, buffer: index });
-    if let Err(error) = crate::agc::abi::agc().write_packet(&wait, out) {
+    let capture = CallCapture::packet(call.0, Queue::Any, out, &wait, || CallDetail::RenderingWait { cursor: command as u64, capacity, mode });
+    let encoded = crate::agc::cmd::Encoders::get().and_then(|encoders| encoders.encoder().write(&wait, Queue::Any, out));
+    CallCapture::finish(capture, out, encoded.is_ok());
+    if let Err(error) = encoded {
         report(call.0, &error.message);
         return 0;
     }
@@ -450,8 +487,11 @@ pub const PACKETS: &[&str] = &[
 
 /// Exports that answer one constant; their arguments, if any, are ignored.
 macro_rules! constants {
-    ($list:ident = $value:expr => $($name:ident),* $(,)?) => {
-        $(agc_export! { fn $name() -> i32 { $value } })*
+    ($list:ident = $value:expr => $($name:ident $(($capture:ident))?),* $(,)?) => {
+        $(agc_export! { fn $name() -> i32 {
+            $(Recorder::$capture(stringify!($name));)?
+            $value
+        } })*
         /// Exports of one constant answer.
         pub const $list: &[&str] = &[$(stringify!($name)),*];
     };
@@ -459,10 +499,10 @@ macro_rules! constants {
 
 constants!(RETURN_ZERO = 0 =>
     sceAgcDriverDbgReadRegister, sceAgcDriverGetExceptionStatus, sceAgcDriverGetTraceInitiator, sceAgcDriverIsPaDebug,
-    sceAgcDriverRegisterDefaultOwner, sceAgcDriverRegisterGpuResetCallbacks, sceAgcDriverSysSubmitFlipHandleProxy,
+    sceAgcDriverRegisterDefaultOwner, sceAgcDriverRegisterGpuResetCallbacks, sceAgcDriverSysSubmitFlipHandleProxy(unsupported_submit),
     sceAgcDriverUnregisterGpuResetCallbacks, sceAgcDriverUserDataImmediateWrite, sceAgcDriverUserDataImmediateWritePacket,
     sceAgcDriverIsCaptureInProgress, sceAgcDriverIsSubmitValidationEnabled, sceAgcDriverIsTraceInProgress,
-    sceAgcDriverInitResourceRegistration, sceAgcDriverSetResourceRegistrationInfo,
+    sceAgcDriverSetResourceRegistrationInfo,
 );
 constants!(RETURN_ONE = 1 => sceAgcDriverGetShaderDebuggingStatus);
 constants!(MODULE_FAILED = MODULE_REGISTRATION_FAILED => sceAgcDriverModuleRegistration);
@@ -475,10 +515,11 @@ constants!(DEBUG_SERVICES = DEBUG_UNAVAILABLE =>
 constants!(FEATURES = FEATURE_UNAVAILABLE =>
     sceAgcDriverAcquireRazorACQ, sceAgcDriverDbgWriteRegister, sceAgcDriverGetGpuPrintfWorkArea, sceAgcDriverGetGpuRefClks,
     sceAgcDriverGetPaDebugInterfaceVersion, sceAgcDriverIsSuspendPointInFlight, sceAgcDriverSetGpuPrintfEnabled,
-    sceAgcDriverSetHsOffchipParamDirect, sceAgcDriverSetTargetRingForDiag, sceAgcDriverSubmitMultiCommandBuffersDirect,
-    sceAgcDriverSubmitToRazorACQ, sceAgcDriverSuspendPointSubmitDirect,
+    sceAgcDriverSetHsOffchipParamDirect, sceAgcDriverSetTargetRingForDiag, sceAgcDriverSubmitMultiCommandBuffersDirect(unsupported_submit),
+    sceAgcDriverSubmitToRazorACQ(unsupported_submit), sceAgcDriverSuspendPointSubmitDirect(unsupported_submit),
 );
 constants!(RESOURCES = RESOURCES_UNAVAILABLE =>
+    sceAgcDriverInitResourceRegistration,
     sceAgcDriverFindResourcesPublic, sceAgcDriverGetDefaultOwner, sceAgcDriverGetOwnerName,
     sceAgcDriverGetResourceBaseAddressAndSizeInBytes, sceAgcDriverGetResourceName, sceAgcDriverGetResourceShaderGuid,
     sceAgcDriverGetResourceType, sceAgcDriverGetResourceUserData, sceAgcDriverInitResourceRegistrationInterface,
@@ -489,8 +530,9 @@ constants!(RESOURCES = RESOURCES_UNAVAILABLE =>
 
 /// Exports AnyPS5 never implemented: each call is reported.
 macro_rules! not_implemented {
-    ($($name:ident),* $(,)?) => {
+    ($($name:ident $(($capture:ident))?),* $(,)?) => {
         $(agc_export! { fn $name() -> i32 {
+            $(Recorder::$capture(stringify!($name));)?
             report(stringify!($name), "not implemented");
             FEATURE_UNAVAILABLE
         } })*
@@ -503,12 +545,13 @@ not_implemented!(
     sceAgcDriverAcquireHDRScopesACQ, sceAgcDriverCreateQueue, sceAgcDriverCwsrResumeAcq, sceAgcDriverCwsrSuspendAcq,
     sceAgcDriverDebugHardwareStatus, sceAgcDriverDeregisterCaptureInterface, sceAgcDriverDestroyQueue, sceAgcDriverGetHsOffchipParam,
     sceAgcDriverGetRegShadowInfo, sceAgcDriverGetRegShadowInfoAgr, sceAgcDriverGetReservedDmemForAgc, sceAgcDriverGetWorkloadStreamInfo,
-    sceAgcDriverHp3dLockEnd, sceAgcDriverHp3dLockStart, sceAgcDriverIDHSSubmit, sceAgcDriverIsCoredumpValid, sceAgcDriverIsEsvmProcess,
+    sceAgcDriverHp3dLockEnd, sceAgcDriverHp3dLockStart, sceAgcDriverIDHSSubmit(unsupported_submit), sceAgcDriverIsCoredumpValid, sceAgcDriverIsEsvmProcess,
     sceAgcDriverIsSuspendPointInFlightDirect, sceAgcDriverNotifyDefaultStates, sceAgcDriverPassInfoDownward, sceAgcDriverPatchClearState,
     sceAgcDriverRegisterCaptureInterface, sceAgcDriverReleaseHDRScopesACQ, sceAgcDriverReleaseRazorACQ, sceAgcDriverSdmaCopyLinearBlocking,
-    sceAgcDriverSetFlip, sceAgcDriverSetTFRingDirect, sceAgcDriverSetValueToSharedGds, sceAgcDriverSetWorkloadComplete,
+    sceAgcDriverSetFlip(unsupported_packet), sceAgcDriverSetTFRingDirect, sceAgcDriverSetValueToSharedGds, sceAgcDriverSetWorkloadComplete,
     sceAgcDriverSetWorkloadStreamInactive, sceAgcDriverSetWorkloadsActive, sceAgcDriverSetupAsyncGraphics, sceAgcDriverSetupRegisterShadow,
-    sceAgcDriverSubmitReprojectionAcb, sceAgcDriverSubmitToHDRScopesACQ, sceAgcDriverSuspendPointSubmit, sceAgcDriverSuspendPointSubmitCdbg,
+    sceAgcDriverSubmitReprojectionAcb(unsupported_submit), sceAgcDriverSubmitToHDRScopesACQ(unsupported_submit),
+    sceAgcDriverSuspendPointSubmit(unsupported_submit), sceAgcDriverSuspendPointSubmitCdbg(unsupported_submit),
     sceAgcDriverSysEnableSubmitDone45Exception, sceAgcDriverSysGetClientNumber, sceAgcDriverSysGetGfxAppGpuResetStatus,
     sceAgcDriverSysIsGameClosed, sceAgcDriverTmpInitIdhs,
 );
@@ -541,7 +584,7 @@ macro_rules! interface_export {
             #[no_mangle]
             pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? $body
         )*
-        /// The exports of the C interface (D21).
+        /// The exports of the C interface.
         pub const INTERFACE: &[&str] = &[$(stringify!($name)),*];
     };
 }
@@ -604,7 +647,12 @@ impl AspectFit {
     }
 }
 
-static FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
+/// EOP flips (`sceVideoOutSubmitEopFlip`, readied by an end-of-pipe interrupt carrying a reserved
+/// token) have no API in the PS5 SDK, whose titles flip with setFlip or `sceVideoOutSubmitFlip`;
+/// the driver keeps no table of reserved tokens for its interrupts (D86).
+fn eop_flips_unsupported() -> Failure {
+    Failure::new(result::INVALID, "EOP flips are not supported: flip with setFlip or sceVideoOutSubmitFlip")
+}
 
 interface_export! {
     fn AgcDriverRegisterVideoOutput(handle: u32, output: *const VideoOutput, error: *mut Error) -> i32 {
@@ -616,21 +664,11 @@ interface_export! {
     fn AgcDriverSubmitFlip(info: *const FlipInfo, error: *mut Error) -> i32 {
         interface_call(error, || Driver::get().flips.submit(required(info, "flip")?))
     }
-    fn AgcDriverReserveEopFlip(info: *const FlipInfo, token: *mut u32, error: *mut Error) -> i32 {
-        interface_call(error, || match Driver::get().flips.reserve_eop(required(info, "flip")?, None)? {
-            Some(reserved) => {
-                // SAFETY: the caller's out-parameter.
-                unsafe { *token = reserved };
-                Ok(())
-            }
-            None => Err(Failure::new(result::FULL, "the flip queue is full")),
-        })
+    fn AgcDriverReserveEopFlip(_info: *const FlipInfo, _token: *mut u32, error: *mut Error) -> i32 {
+        interface_call(error, || Err(eop_flips_unsupported()))
     }
-    fn AgcDriverReserveEopFlipAt(info: *const FlipInfo, token: u32, error: *mut Error) -> i32 {
-        interface_call(error, || match Driver::get().flips.reserve_eop(required(info, "flip")?, Some(token))? {
-            Some(_) => Ok(()),
-            None => Err(Failure::new(result::FULL, "the flip queue is full")),
-        })
+    fn AgcDriverReserveEopFlipAt(_info: *const FlipInfo, _token: u32, error: *mut Error) -> i32 {
+        interface_call(error, || Err(eop_flips_unsupported()))
     }
     fn AgcDriverPresentationApi() -> u32 {
         interface::PRESENTATION_NATIVE_WINDOW
@@ -773,6 +811,7 @@ interface_export! {
     }
     fn AgcDriverShutdown() {
         Driver::get().shutdown();
+        Recorder::shutdown();
     }
 }
 
@@ -784,17 +823,18 @@ fn present(window: &PresentationWindow, frame: &Frame, gpu_ready: Option<unsafe 
     if let Some(message) = driver.flips.failure() {
         return Err(Failure::new(result::FAILED, message));
     }
-    if Presentation::present(window, frame)? {
-        FRAMES_PRESENTED.fetch_add(1, Ordering::Relaxed);
-    }
-    // SAFETY: VideoOut's callback; the display buffers are released.
-    unsafe { gpu_ready(context) };
+    // VideoOut gives the display buffer back to the title in this callback (D155): once, as soon
+    // as nothing reads it any more, which is before the D3D12 side of the frame.
+    let mut released = false;
+    let mut release = || {
+        if !std::mem::replace(&mut released, true) {
+            // SAFETY: VideoOut's callback with its own context, called once.
+            unsafe { gpu_ready(context) };
+        }
+    };
+    Presentation::present(window, frame, &mut release)?;
+    release();
     Ok(())
-}
-
-/// Frames the display has shown.
-pub fn frames_presented() -> u64 {
-    FRAMES_PRESENTED.load(Ordering::Relaxed)
 }
 
 /// The module's exports, by group (`agc::exports`).

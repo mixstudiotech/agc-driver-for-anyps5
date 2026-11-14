@@ -1,11 +1,13 @@
-//! libSceAgc's shader objects (PLAN P3.4 step 2f): `sceAgcCreateShader` and the functions that
-//! derive register state from shaders. The console library's driver calls here only record
-//! (shader preparation scopes, ABI resolution) and have nothing to do in the runtime: the
-//! programs are translated when a draw first uses them (D4).
+//! libSceAgc's shader objects: `sceAgcCreateShader` and the functions that
+//! derive register state from shaders. A whole program is handed to the target when its object
+//! is made (here, or by `sceAgcFuseShaderHalves` for halves): the target translates it then and
+//! puts host values into the object's registers.
 
 use super::report;
+use crate::agc::diag::ShaderCapture;
 use crate::agc::ShaderRegister;
 use crate::agc_export;
+use crate::ir::RegisterBank;
 
 /// `Shader` (0x60 bytes): the header a shader binary starts with.
 #[repr(C)]
@@ -120,30 +122,28 @@ pub fn rebase_program(registers: &mut [ShaderRegister], lo: u32, base: u64) -> R
     Ok(())
 }
 
-/// A self-relative pointer of a binary as an absolute one (null stays null).
-///
-/// # Safety
-/// `field` points to a pointer-sized field of the binary.
-unsafe fn resolve<T>(field: *mut *mut T) {
-    // SAFETY: the caller's contract.
-    unsafe {
-        let offset = *field as usize;
-        if offset != 0 {
-            *field = (offset.wrapping_add(field as usize)) as *mut T;
-        }
-    }
-}
-
 agc_export! { fn sceAgcCreateShader(destination: *mut *mut Shader, header: *mut Shader, code: u64) -> i32 {
+    // SAFETY: the title supplies its shader binary and the destination for the created object.
+    unsafe { create_shader(destination, header, code, &*super::agc().target) }
+} }
+
+/// Relocation and translation happen privately. The binary stays retryable on every error,
+/// including a target that modifies some registers before discovering an unsupported feature.
+unsafe fn create_shader(destination: *mut *mut Shader, header: *mut Shader, code: u64, target: &dyn crate::agc::target::Target) -> i32 {
     const F: &str = "sceAgcCreateShader";
-    if destination.is_null() || header.is_null() || code == 0 {
+    if destination.is_null() {
+        return error::INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller supplies the destination; failed creation never publishes an object.
+    unsafe { *destination = std::ptr::null_mut() };
+    if header.is_null() || code == 0 {
         return error::INVALID_ARGUMENT;
     }
     if code & 0xffff_0000_0000_00ff != 0 {
         return error::INVALID_ALIGNMENT;
     }
     // SAFETY: the title passes the binary's header, in memory it owns.
-    let shader = unsafe { &mut *header };
+    let shader = unsafe { &*header };
     if shader.file_header != SHADER_MAGIC || shader.version != SHADER_VERSION {
         report(F, "invalid shader header or version");
         return error::INVALID_SHADER_PROGRAM;
@@ -159,39 +159,187 @@ agc_export! { fn sceAgcCreateShader(destination: *mut *mut Shader, header: *mut 
             return error::INVALID_SHADER_PROGRAM;
         }
     };
-    // In a binary the pointers hold offsets from themselves; the header becomes the object.
-    // SAFETY: the fields lie in the header the title passed (and the user data it points to).
-    unsafe {
-        resolve(&mut shader.cx_registers);
-        resolve(&mut shader.sh_registers);
-        resolve(&mut shader.user_data);
-        resolve(&mut shader.specials);
-        resolve(&mut shader.input_semantics as *mut *const u32 as *mut *mut u32);
-        resolve(&mut shader.output_semantics as *mut *const u32 as *mut *mut u32);
-        if let Some(user_data) = shader.user_data.as_mut() {
-            resolve(&mut user_data.direct_resource_offset);
-            for sharp in &mut user_data.sharp_resource_offset {
-                resolve(sharp);
-            }
+    let capture = ShaderCapture::create(shader, code);
+    // SAFETY: the binary's relative pointers refer to the title's initialized shader data.
+    let mut translation = match unsafe { ShaderTranslation::binary(shader, code) } {
+        Ok(translation) => translation,
+        Err(reason) => {
+            report(F, &reason.message);
+            return error::INVALID_SHADER_PROGRAM;
         }
-    }
-    shader.code = code;
+    };
     if let Some(lo) = lo {
-        if shader.sh_registers.is_null() || shader.num_sh_registers == 0 {
+        if translation.sh.is_empty() {
             report(F, "the shader has no program address registers");
             return error::INVALID_SHADER_PROGRAM;
         }
-        // SAFETY: `num_sh_registers` registers at the resolved pointer.
-        let registers = unsafe { std::slice::from_raw_parts_mut(shader.sh_registers, usize::from(shader.num_sh_registers)) };
-        if let Err(reason) = rebase_program(registers, lo, code) {
+        if let Err(reason) = rebase_program(&mut translation.sh, lo, code) {
             report(F, reason);
             return error::INVALID_SHADER_PROGRAM;
         }
     }
-    // SAFETY: checked non-null.
-    unsafe { *destination = header };
+    if matches!(shader.kind, kind::CS | kind::PS | kind::GS | kind::HS) {
+        if let Err(reason) = translation.translate(target).and_then(|_| translation.register()) {
+            report(F, &reason.message);
+            return error::INVALID_SHADER_PROGRAM;
+        }
+    }
+    // A function shader has no program registers: the programs that call it take its code in.
+    if shader.kind == kind::FS {
+        if let Err(reason) = target.function_created(code, shader.shader_size) {
+            report(F, &reason.message);
+        }
+    }
+    // SAFETY: all of the binary's destinations remain writable; no fallible work follows.
+    unsafe {
+        translation.publish(header);
+        ShaderCapture::finish(capture, &*header);
+        *destination = header;
+    }
     0
-} }
+}
+
+/// A shader's prospective header and private copies of everything translation can modify.
+/// The pointers in `shader` name the final destinations, never these temporary vectors.
+pub(super) struct ShaderTranslation {
+    pub shader: Shader,
+    sh: Vec<ShaderRegister>,
+    cx: Vec<ShaderRegister>,
+    specials: Option<ShaderSpecialRegs>,
+    user_data: Option<ShaderUserData>,
+}
+
+impl ShaderTranslation {
+    /// # Safety
+    /// The resolved shader's pointers name live, initialized arrays of the recorded lengths.
+    pub unsafe fn new(shader: Shader) -> crate::Result<Self> {
+        let registers = |pointer: *const ShaderRegister, count: u8| -> crate::Result<Vec<ShaderRegister>> {
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            if pointer.is_null() {
+                return Err(crate::Error::invalid("null shader register array"));
+            }
+            // SAFETY: the constructor's contract, after the null check.
+            Ok(unsafe { std::slice::from_raw_parts(pointer, usize::from(count)) }.to_vec())
+        };
+        Ok(Self {
+            sh: registers(shader.sh_registers, shader.num_sh_registers)?,
+            cx: registers(shader.cx_registers, shader.num_cx_registers)?,
+            // SAFETY: the constructor's contract; null means no specials.
+            specials: unsafe { shader.specials.as_ref() }.copied(),
+            shader,
+            user_data: None,
+        })
+    }
+
+    fn relative<T>(field: *const (), offset: *const T) -> *mut T {
+        if offset.is_null() { std::ptr::null_mut() } else { (field as usize).wrapping_add(offset as usize) as *mut T }
+    }
+
+    /// # Safety
+    /// The binary's relative pointers name live shader data, writable when it is published.
+    unsafe fn binary(binary: &Shader, code: u64) -> crate::Result<Self> {
+        let mut shader = *binary;
+        shader.code = code;
+        shader.cx_registers = Self::relative(std::ptr::addr_of!(binary.cx_registers).cast(), binary.cx_registers);
+        shader.sh_registers = Self::relative(std::ptr::addr_of!(binary.sh_registers).cast(), binary.sh_registers);
+        shader.user_data = Self::relative(std::ptr::addr_of!(binary.user_data).cast(), binary.user_data);
+        shader.specials = Self::relative(std::ptr::addr_of!(binary.specials).cast(), binary.specials);
+        shader.input_semantics = Self::relative(std::ptr::addr_of!(binary.input_semantics).cast(), binary.input_semantics);
+        shader.output_semantics = Self::relative(std::ptr::addr_of!(binary.output_semantics).cast(), binary.output_semantics);
+        // SAFETY: the binary's resolved pointers, under the caller's contract.
+        let mut translation = unsafe { Self::new(shader)? };
+        if let Some(original) = unsafe { shader.user_data.as_ref() } {
+            let mut user_data = *original;
+            user_data.direct_resource_offset = Self::relative(std::ptr::addr_of!(original.direct_resource_offset).cast(), original.direct_resource_offset);
+            for (index, offset) in user_data.sharp_resource_offset.iter_mut().enumerate() {
+                *offset = Self::relative(std::ptr::addr_of!(original.sharp_resource_offset[index]).cast(), *offset);
+            }
+            translation.user_data = Some(user_data);
+        }
+        Ok(translation)
+    }
+
+    pub fn translate(&mut self, target: &dyn crate::agc::target::Target) -> crate::Result<()> {
+        let embedded_constant_bytes = self.shader.embedded_constant_buffer_size_dqw.checked_mul(16)
+            .filter(|&bytes| bytes <= self.shader.shader_size)
+            .ok_or_else(|| crate::Error::invalid("embedded shader constants exceed the shader blob"))?;
+        let specials = self.specials.as_mut();
+        let stages = specials.as_ref().map_or(0, |specials| specials.vgt_shader_stages_en.value);
+        let dispatch_modifier = specials.as_ref().map_or(0, |specials| specials.dispatch_modifier);
+        target.shader_created(crate::agc::target::ShaderObject {
+            kind: self.shader.kind,
+            code_address: self.shader.code,
+            code_bytes: self.shader.shader_size,
+            embedded_constant_bytes,
+            sh: &mut self.sh,
+            sh_address: self.shader.sh_registers as u64,
+            cx: &mut self.cx,
+            ge_cntl: specials.map(|specials| &mut specials.ge_cntl),
+            stages,
+            dispatch_modifier,
+            scratch_bytes_per_lane: u32::from(self.shader.scratch_size_dw_per_thread) * 4,
+        })
+    }
+
+    pub fn register(&self) -> crate::Result<()> {
+        // Intern the future arrays at their final addresses. Failure still leaves the title's
+        // bytes untouched; address lookup also compares their contents before using a copy.
+        if let Ok(encoders) = crate::agc::cmd::Encoders::get() {
+            for (bank, address, pairs) in [
+                (RegisterBank::Shader, self.shader.sh_registers as u64, self.sh.as_slice()),
+                (RegisterBank::Context, self.shader.cx_registers as u64, self.cx.as_slice()),
+            ] {
+                encoders.tables().register_shader(bank, address, pairs)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn capture_fused(&self, specials: &[u8]) -> Option<ShaderCapture> {
+        let mut shader = self.shader;
+        shader.sh_registers = self.sh.as_ptr().cast_mut();
+        shader.cx_registers = self.cx.as_ptr().cast_mut();
+        shader.specials = specials.as_ptr().cast_mut().cast();
+        ShaderCapture::fused(&shader)
+    }
+
+    /// # Safety
+    /// The shader's original destinations and `header` are live and writable. No caller may
+    /// observe the object until this method returns.
+    pub unsafe fn publish(&self, header: *mut Shader) {
+        // SAFETY: the caller's contract; empty arrays may have null destinations.
+        unsafe {
+            if !self.cx.is_empty() {
+                std::ptr::copy_nonoverlapping(self.cx.as_ptr(), self.shader.cx_registers, self.cx.len());
+            }
+            if let Some(specials) = self.specials {
+                self.shader.specials.write(specials);
+            }
+            if let Some(user_data) = self.user_data {
+                self.shader.user_data.write(user_data);
+            }
+            self.publish_binding(header);
+        }
+    }
+
+    /// Publishes a binding whose context and specials already belong to an immutable cached
+    /// translation. Only its caller-owned SH array and header may be written on this path.
+    ///
+    /// # Safety
+    /// The SH array and `header` are writable, and the header's context and specials remain
+    /// live and contain this translation's values for the lifetime of the binding.
+    pub unsafe fn publish_binding(&self, header: *mut Shader) {
+        // SAFETY: the caller's contract; an empty SH array may have a null destination.
+        unsafe {
+            if !self.sh.is_empty() {
+                std::ptr::copy_nonoverlapping(self.sh.as_ptr(), self.shader.sh_registers, self.sh.len());
+            }
+            header.write(self.shader);
+        }
+    }
+}
 
 /// A shader's context registers.
 ///
@@ -492,3 +640,7 @@ pub const SHADERS: &[&str] = &[
     "sceAgcCreateShader", "sceAgcGetGsPrimPayload", "sceAgcCreatePrimState", "sceAgcUpdatePrimState",
     "sceAgcCreateInterpolantMapping_10000", "sceAgcUpdateInterpolantMapping_10000", "sceAgcGetGsOversubscription",
 ];
+
+#[cfg(test)]
+#[path = "../../../tests/unit/agc/abi/shader.rs"]
+mod tests;

@@ -7,10 +7,12 @@
 // s[0:1]  parameter block (68 dwords): source layout at dword 0, destination layout at 32,
 //         then width, height, log2 of the element bytes, flags (1 = fill, 2 = comp-to-single).
 //         Fill reads a 16-byte texel from source-layout dwords 11..14 instead of source memory.
-// layout: base (2), slice stride (2), pitch (elements of linear levels, blocks of tiled ones),
-//         log2 block width, log2 block height, log2 block bytes, tail origin x, tail origin y,
-//         pipe/bank XOR in bytes, 5 unused, then 16 equation masks at dword 16 (x bits 0-11,
-//         y bits 12-23, slice bits 24-31). Linear levels are 1x1-element blocks with zero masks.
+// layout: base (2), slice stride (2: between layers, or slabs of block-depth slices of a thick
+//         volume), pitch (elements of linear levels, blocks of tiled ones), log2 block width,
+//         log2 block height, log2 block bytes, tail origin x, tail origin y, pipe/bank XOR in
+//         bytes, 4 unused, log2 block depth (0 but for thick volumes), then 16 equation masks at
+//         dword 16 (x bits 0-11, y bits 12-23, slice bits 24-31). Linear levels are 1x1-element
+//         blocks with zero masks.
 // s2, s3, s4: group id x, y, z.  v0: thread id x.
 
   .text
@@ -107,9 +109,10 @@
   v_add_nc_u32 v6, s80, v6
   v_lshlrev_b32 v6, s15, v6
   v_add_nc_u32 v5, v6, v5
-  s_mul_i32 s80, s4, s10
-  s_mul_hi_u32 s81, s4, s10
-  s_mul_i32 s82, s4, s11
+  s_lshr_b32 s83, s4, s23
+  s_mul_i32 s80, s83, s10
+  s_mul_hi_u32 s81, s83, s10
+  s_mul_i32 s82, s83, s11
   s_add_u32 s81, s81, s82
   s_add_u32 s80, s80, s8
   s_addc_u32 s81, s81, s9
@@ -196,9 +199,10 @@
   v_add_nc_u32 v6, s80, v6
   v_lshlrev_b32 v6, s47, v6
   v_add_nc_u32 v5, v6, v5
-  s_mul_i32 s80, s4, s42
-  s_mul_hi_u32 s81, s4, s42
-  s_mul_i32 s82, s4, s43
+  s_lshr_b32 s83, s4, s55
+  s_mul_i32 s80, s83, s42
+  s_mul_hi_u32 s81, s83, s42
+  s_mul_i32 s82, s83, s43
   s_add_u32 s81, s81, s82
   s_add_u32 s80, s80, s40
   s_addc_u32 s81, s81, s41

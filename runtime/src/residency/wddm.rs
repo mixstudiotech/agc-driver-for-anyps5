@@ -1,18 +1,14 @@
 //! The WDDM device and guest window behind [`GuestResidency`].
 
 use super::{
-    import_budget, GuestResidency, LocalMemory, Queue, ResidencyDevice, ResidencyOptions,
+    import_budget, GuestResidency, ImportCache, LocalMemory, Queue, ResidencyDevice, ResidencyOptions,
     ResidencyWindow,
 };
 use crate::{
-    backend::{
-        va,
-        wddm::{Buffer, Device, GuestWindow, MemoryKind, QueueKind, TargetSet, VaReservation},
-    },
+    backend::wddm::{Buffer, Device, GuestWindow, QueueKind, TargetSet, VaReservation},
     Error, ErrorKind, Result,
 };
 use std::{
-    collections::BTreeMap,
     ffi::c_void,
     ptr::NonNull,
     rc::Rc,
@@ -29,15 +25,9 @@ pub fn guest_window_reserved() -> bool {
     GUEST_WINDOW.load(Ordering::Acquire)
 }
 
-/// The guest window and the host-copy window (§9.1), dropped in that order; the host-copy window
-/// is freed once its last copy is.
+/// The guest GPU VA window and its mirror at guest VA + 2^40.
 pub struct WddmWindow {
     window: GuestWindow,
-    host_copy: VaReservation,
-    /// `host_copy` reads zero where nothing is mapped.
-    host_copy_zero: bool,
-    /// Host-layout copy memory in `host_copy`, by address.
-    copies: BTreeMap<u64, Buffer>,
 }
 
 impl WddmWindow {
@@ -46,11 +36,10 @@ impl WddmWindow {
         &self.window
     }
 
-    /// `[va::HOST_COPY_BASE, va::HOST_COPY_END)`: host-layout copies of guest surfaces at guest
-    /// VA + 2^40 ([`GuestResidency::ensure_host_copy`]), and later staged copies of guest memory
-    /// outside the guest window (§7).
+    /// `[va::HOST_COPY_BASE, va::HOST_COPY_END)`: the mirror window, where every import is
+    /// mapped again at guest VA + 2^40.
     pub fn host_copy(&self) -> &VaReservation {
-        &self.host_copy
+        self.window.mirror_reservation().expect("the residency's guest window reserves its mirror")
     }
 }
 
@@ -61,7 +50,7 @@ impl Drop for WddmWindow {
 }
 
 impl GuestResidency<WddmWindow> {
-    /// The open sequence (§9.2): reserves the guest window and the host-copy window, and sets the
+    /// The open sequence (§9.2): reserves the guest window and the mirror window, and sets the
     /// import budget. Call it right after [`Device::open`], before the device opens further
     /// queues, rings or pools and before any D3D12 device exists in the process. One guest window
     /// per process.
@@ -85,7 +74,7 @@ fn open_windows(
 ) -> Result<GuestResidency<WddmWindow>> {
     // Guest memory no import maps faults the device, as on PS5; the partially resident (PRT)
     // ranges the guest registers read zero through Zero PTEs ([`GuestResidency::sparse_reserve`]).
-    let window = device
+    let mut window = device
         .reserve_guest_window(options.window_base, options.window_end)
         .map_err(|error| match error.kind {
             ErrorKind::System => Error::new(
@@ -96,19 +85,9 @@ fn open_windows(
             ),
             _ => error,
         })?;
-    // Host copies that no work retiled (an image descriptor computed at run time) read zero
-    // rather than faulting the device; a driver that refuses zero reservations faults instead.
-    let (base, size) = (va::HOST_COPY_BASE, va::HOST_COPY_END - va::HOST_COPY_BASE);
-    let (host_copy, host_copy_zero) = match device.reserve_va_zero(base, size) {
-        Ok(reservation) => (reservation, true),
-        Err(error) => {
-            eprintln!(
-                "[agc-rust] the host-copy window faults on unretiled copies: a zero reservation failed: {}",
-                error.message
-            );
-            (device.reserve_va(base, size)?, false)
-        }
-    };
+    // Mirror addresses no import or driver memory maps read zero rather than faulting the
+    // device (for example, an image descriptor computed at run time).
+    window.reserve_mirror(device)?;
     let local = device.video_memory()?.local.budget;
     // APS5_IMPORT_BUDGET_MIB overrides the default (half of the local segment budget): imports
     // pin guest system memory, not the GPU's carve-out, and a budget below what a frame touches
@@ -118,20 +97,12 @@ fn open_windows(
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map_or(options.import_budget, |mib| mib << 20);
     let budget = import_budget(requested, local);
-    eprintln!(
+    crate::diag!(
         "[agc-rust] residency: import budget {} MiB (local segment budget {} MiB)",
         budget >> 20,
         local >> 20
     );
-    Ok(GuestResidency::new(
-        WddmWindow {
-            window,
-            host_copy,
-            host_copy_zero,
-            copies: BTreeMap::new(),
-        },
-        budget,
-    ))
+    Ok(GuestResidency::new(WddmWindow { window }, budget))
 }
 
 impl ResidencyDevice for Device {
@@ -156,6 +127,11 @@ impl ResidencyDevice for Device {
         Device::settle_paging(self)
     }
 
+    fn defer_paging(&mut self) -> Result<()> {
+        Device::defer_paging(self);
+        Ok(())
+    }
+
     fn local_memory(&self) -> Result<LocalMemory> {
         let local = self.video_memory()?.local;
         Ok(LocalMemory {
@@ -163,6 +139,13 @@ impl ResidencyDevice for Device {
             budget: local.budget,
         })
     }
+}
+
+/// `done`, after the device has looked at its warm queues: a window operation is a kernel call,
+/// and a scene's first frame makes hundreds of them in one device-thread step (B106).
+fn fed(done: Result<()>, device: &mut Device) -> Result<()> {
+    done?;
+    device.feed_warm(std::time::Instant::now())
 }
 
 impl ResidencyWindow for WddmWindow {
@@ -175,7 +158,7 @@ impl ResidencyWindow for WddmWindow {
     }
 
     fn sparse_zero(&mut self, device: &mut Device, range: super::GuestRange) -> Result<()> {
-        self.window.sparse_zero(device, range.address, range.bytes)
+        fed(self.window.sparse_zero(device, range.address, range.bytes), device)
     }
 
     fn base(&self) -> u64 {
@@ -193,59 +176,63 @@ impl ResidencyWindow for WddmWindow {
         guest: u64,
         bytes: u64,
         alias: NonNull<c_void>,
+        cache: ImportCache,
     ) -> Result<()> {
-        // SAFETY: the caller's contract is `GuestWindow::import`'s.
-        unsafe {
+        // SAFETY: the caller's contract is `GuestWindow::import_backing`'s.
+        let imported = unsafe {
             self.window
-                .import_backing(device, id, guest, bytes, alias.as_ptr().cast())
-        }
-        .map(|_| ())
+                .import_backing(device, id, guest, bytes, alias.as_ptr().cast(), cache)
+        };
+        fed(imported, device)
     }
 
     fn bind_backing(&mut self, device: &mut Device, guest: u64, bytes: u64, id: u64, offset: u64) -> Result<()> {
-        self.window.bind_backing(device, guest, bytes, id, offset)
+        fed(self.window.bind_backing(device, guest, bytes, id, offset), device)
     }
 
     fn release_bindings(&mut self, device: &mut Device, guest: u64, bytes: u64) -> Result<()> {
-        self.window.release_bindings(device, guest, bytes)
+        fed(self.window.release_bindings(device, guest, bytes), device)
+    }
+
+    fn release_bindings_zero(&mut self, device: &mut Device, guest: u64, bytes: u64) -> Result<()> {
+        fed(self.window.release_bindings_zero(device, guest, bytes), device)
+    }
+
+    fn split_binding(&mut self, at: u64) {
+        self.window.split_binding(at);
+    }
+
+    fn binding_backings(&self, guest: u64, bytes: u64) -> Vec<u64> {
+        self.window.binding_backings(guest, bytes)
+    }
+
+    fn bindings_idle(&self, guest: u64, bytes: u64) -> bool {
+        self.window.bindings_idle(guest, bytes)
     }
 
     fn release_backing(&mut self, device: &mut Device, id: u64) -> Result<()> {
-        self.window.release_backing(device, id)
+        fed(self.window.release_backing(device, id), device)
     }
 
     fn backing_at(&self, id: u64) -> Option<&Buffer> {
         self.window.backing(id)
     }
 
-    fn allocate_copy(&mut self, device: &mut Device, address: u64, bytes: u64) -> Result<()> {
-        let size =
-            usize::try_from(bytes).map_err(|_| Error::invalid("host copy size overflows"))?;
-        let copy = device.allocate_at(size, MemoryKind::Device, address, &self.host_copy)?;
-        self.copies.insert(address, copy);
-        Ok(())
+    fn mirror_detach(&mut self, device: &mut Device, guest: u64, bytes: u64) -> Result<()> {
+        fed(self.window.detach_mirror(device, guest, bytes).map(|_| ()), device)
     }
 
-    fn release_copy(&mut self, device: &mut Device, address: u64) -> Result<()> {
-        let copy = self
-            .copies
-            .get(&address)
-            .ok_or_else(|| Error::invalid(format!("no host copy starts at 0x{address:x}")))?;
-        if !device.await_buffer(copy)? {
-            return Err(Error::invalid(format!(
-                "the host copy at 0x{address:x} is still held after its submissions retired"
-            )));
-        }
-        // The copy's addresses read zero again, as before it came: a program that finds an image
-        // at run time reads there whether or not the image has a copy at the moment.
-        if self.host_copy_zero {
-            device.map_zero(&self.host_copy, copy.address(), copy.size() as u64)?;
-        }
-        self.copies.remove(&address);
-        Ok(())
+    fn mirror_attach(&mut self, device: &mut Device, guest: u64) -> Result<()> {
+        fed(self.window.attach_mirror(device, guest).map(|_| ()), device)
     }
 
-    fn copy_at(&self, address: u64) -> Option<&Buffer> {
-        self.copies.get(&address)
+    fn mirror_idle(&self, guest: u64) -> bool { self.window.mirror_idle(guest) }
+
+    fn mirror_memory(&self, guest: u64) -> Option<&Buffer> {
+        self.window.mirror_memory(guest)
+    }
+
+    fn mirror_targets(&self, guest: u64, bytes: u64) -> Option<Vec<&Buffer>> {
+        self.window.mirror_targets(guest, bytes)
     }
 }

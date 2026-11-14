@@ -1,4 +1,4 @@
-//! libSceAgcDriver in Rust (PLAN P3.4 step 3, decisions D15, D21): the guest's `sceAgcDriver*`
+//! libSceAgcDriver in Rust: the guest's `sceAgcDriver*`
 //! functions, and the `AgcDriver*` interface AnyPS5's other modules use, in place of the C++
 //! libSceAgcDriver.
 
@@ -10,6 +10,8 @@ pub mod flips;
 pub mod interface;
 pub mod memory;
 pub mod present;
+pub mod profile;
+pub mod wake;
 
 use anyps5::Anyps5;
 use device::DeviceService;
@@ -63,14 +65,14 @@ impl Tessellation {
         self.base.store(base, Ordering::Release);
         self.bytes.store(bytes, Ordering::Release);
         if self.set.fetch_or(Self::FACTOR, Ordering::AcqRel) & Self::FACTOR == 0 {
-            eprintln!("[agc] tessellation factor ring at {base:#x}, {bytes} bytes");
+            crate::diag!("[agc] tessellation factor ring at {base:#x}, {bytes} bytes");
         }
     }
 
     pub fn set_offchip(&self, param: u32) {
         self.offchip.store(param, Ordering::Release);
         if self.set.fetch_or(Self::OFFCHIP, Ordering::AcqRel) & Self::OFFCHIP == 0 {
-            eprintln!("[agc] off-chip tessellation parameter {param:#x}");
+            crate::diag!("[agc] off-chip tessellation parameter {param:#x}");
         }
     }
 
@@ -87,7 +89,8 @@ impl Tessellation {
 pub struct Host {
     pub service: DeviceService,
     pub arena: Arc<Anyps5>,
-    /// The device's adapter, for presenters on the same GPU: LUID low and high.
+    /// The device's adapter, for presenters on the same GPU: the LUID's low and high parts on
+    /// Windows, the render node's device number (major, minor) on Linux.
     pub adapter: (u32, i32),
 }
 
@@ -117,7 +120,7 @@ impl Driver {
         DRIVER.get_or_init(Self::new)
     }
 
-    #[cfg(all(feature = "wddm", target_os = "windows"))]
+    #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
     fn open(&self) -> crate::Result<Host> {
         let arena = Arc::new(Anyps5::resolve()?);
         let adapter = Arc::new(OnceLock::new());
@@ -130,23 +133,50 @@ impl Driver {
                 Ok(engine)
             },
             self.flips.clone(),
-            arena.clone(),
-            self.registrations.clone(),
         )?;
         anyps5::GuestArena::set_import_release(&*arena, Some((Self::release_imports, std::ptr::null_mut())));
+        anyps5::GuestArena::set_gpu_rinse(&*arena, Some((Self::rinse, std::ptr::null_mut())));
+        if !arena.set_failure_report(Self::failure_report, true) {
+            crate::diag!("[agc] libc has no failure reports: a process failure leaves the GPU's waits as they are (D149)");
+        }
         let adapter = *adapter.get().expect("set before the device opened");
         Ok(Host { service, arena, adapter })
     }
 
-    #[cfg(not(all(feature = "wddm", target_os = "windows")))]
+    #[cfg(not(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux"))))]
     fn open(&self) -> crate::Result<Host> {
-        Err(crate::Error::unsupported("libSceAgcDriver needs the wddm backend on Windows"))
+        Err(crate::Error::unsupported("libSceAgcDriver needs the wddm backend on Windows or the libdrm-amdgpu backend on Linux"))
     }
 
     /// libc's call before a guest mapping change over imports.
-    #[cfg(all(feature = "wddm", target_os = "windows"))]
+    #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
     unsafe extern "C" fn release_imports(_user: *mut std::ffi::c_void, address: usize, bytes: usize) -> bool {
         Self::get().started().is_some_and(|host| host.service.release(crate::residency::GuestRange::new(address as u64, bytes as u64)))
+    }
+
+    /// libc's failure report, on the failing thread before a crash or an abort ends the process
+    /// (D149): the device thread submits nothing more and ends the waits of the batches on the
+    /// GPU, so that they finish while the process is frozen or torn down instead of running into
+    /// the OS's GPU timeout.
+    #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
+    extern "C" fn failure_report() {
+        /// Longer than the device thread's look at its batches, short beside a crash report.
+        const LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+        if let Some(host) = Self::get().started() {
+            host.service.quiesce(LIMIT);
+        }
+    }
+
+    /// libkernel's call on the APR thread before publishing a read's completion.
+    #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
+    unsafe extern "C" fn rinse(_user: *mut std::ffi::c_void, address: usize, bytes: usize) {
+        let range = crate::residency::GuestRange::new(address as u64, bytes as u64);
+        if let Some(host) = Self::get().started() {
+            let may_alias = || anyps5::GuestArena::direct_memory_may_alias(&*host.arena, range.address, range.bytes);
+            if !host.service.rinse(range, may_alias) {
+                crate::diag!("[agc] APR cache rinse did not complete for {range}");
+            }
+        }
     }
 
     /// The opened device, opening it on first use.
@@ -167,6 +197,9 @@ impl Driver {
         let Some(host) = self.started() else {
             return;
         };
+        anyps5::GuestArena::set_gpu_rinse(&*host.arena, None);
+        #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
+        host.arena.set_failure_report(Self::failure_report, false);
         host.service.stop();
         anyps5::GuestArena::set_import_release(&*host.arena, None);
         self.flips.shutdown();

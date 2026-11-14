@@ -30,7 +30,16 @@ pub(super) fn pack(
     if (tail..count).all(|i| usize::from(m.addr[i]) == usize::from(m.addr[tail]) + i - tail) {
         return Ok(());
     }
-    let base = ctx.regs.scratch_vgprs((count - tail) as u8)?;
+    // An expansion may hold addresses in scratch VGPRs already (`sampling`): the tuple goes
+    // above them, so that no move overwrites an address another one still reads.
+    let scratch = ctx.regs.scratch_base();
+    let held = m.addr[..count]
+        .iter()
+        .filter_map(|&r| u16::from(r).checked_sub(scratch))
+        .map(|offset| offset + 1)
+        .max()
+        .unwrap_or(0) as u8;
+    let base = ctx.regs.scratch_vgprs(held + (count - tail) as u8)? + held;
     for i in tail..count {
         let dst = base + (i - tail) as u8;
         ctx.lower_gfx1013(

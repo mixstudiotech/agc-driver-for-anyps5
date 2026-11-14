@@ -15,10 +15,21 @@
 //!   `OPCODE`, `WORDS` (the dwords the table describes, the header included), its fields as the
 //!   caller's `PacketField` (`PacketField::new(dword, shift, width)`, dword 0 the header) and
 //!   `enums`.
+//! - `shadowed_ranges!(gfx115 in crate::amd::defs)` makes `shadowed_gfx115` (or
+//!   `shadowed_gfx12`): the register ranges the CP register shadow restores, `UCONFIG`,
+//!   `CONTEXT`, `SH` and `CS_SH` in Mesa's `ac_reg_range_type` order, as slices of the caller's
+//!   `RegisterRange` (`RegisterRange::new(offset, size)`, byte address and bytes). gfx11.5 has
+//!   Mesa's tables; the gfx12 ones are derived from the register database (`shadow.rs`).
+//! - `register_conversions!(in crate::conversion)` makes the guest register classes of decisions
+//!   D51 for both hosts from the guest's and the hosts' databases and the class list in
+//!   `agc/register_classes.json` ([`conversions`]): `Hook`, `PROGRAMS`, `NAMES`, `GFX115` and
+//!   `GFX12`, built from the types of the named module.
 //!
 //! Fields are the caller's `Field` type, built with `Field::new(shift, width)`.
 
 mod cexpr;
+mod shadow;
+mod conversions;
 
 use proc_macro::{TokenStream, TokenTree};
 use serde_json::{Map, Value};
@@ -295,6 +306,37 @@ pub fn packets(input: TokenStream) -> TokenStream {
         .unwrap_or_else(|error| fail(format!("packets!: generated code does not parse: {error}")))
 }
 
+/// The guest register classes of decisions D51 for gfx11.5 and gfx12, with the types of the
+/// module `in` names: `Bank`, `FieldProgram`, `FieldMove`, `BankConversions`, `HostConversions`.
+#[proc_macro]
+pub fn register_conversions(input: TokenStream) -> TokenStream {
+    let path = match arguments(input) {
+        Ok((None, path)) => path,
+        Ok((Some(chip), _)) => return fail(format!("register_conversions!: the classes cover every host (got `{chip}`)")),
+        Err(message) => return fail(format!("register_conversions!: {message}")),
+    };
+    match conversions::conversions(&path) {
+        Ok(code) => code
+            .parse()
+            .unwrap_or_else(|error| fail(format!("register_conversions!: generated code does not parse: {error}"))),
+        Err(message) => fail(format!("register_conversions!: {message}")),
+    }
+}
+
+/// The direct host register maps, SET range bitmaps and packet engine masks.
+#[proc_macro]
+pub fn host_register_maps(input: TokenStream) -> TokenStream {
+    let path = match arguments(input) {
+        Ok((None, path)) => path,
+        Ok((Some(chip), _)) => return fail(format!("host_register_maps!: the maps cover both hosts (got `{chip}`)")),
+        Err(message) => return fail(format!("host_register_maps!: {message}")),
+    };
+    match conversions::host_map::generate(&path) {
+        Ok(code) => code.parse().unwrap_or_else(|error| fail(format!("host_register_maps!: generated code does not parse: {error}"))),
+        Err(message) => fail(format!("host_register_maps!: {message}")),
+    }
+}
+
 /// AMD's CP packet tables (`src/amd/packets` in Mesa), per host generation: the table and the
 /// opcode header.
 const CP_TABLES: &[(&str, &str, &str)] = &[
@@ -428,4 +470,21 @@ pub fn cp_packets(input: TokenStream) -> TokenStream {
     out.push_str("}\n");
     out.parse()
         .unwrap_or_else(|error| fail(format!("cp_packets!({generation}): generated code does not parse: {error}")))
+}
+
+/// The register ranges the CP register shadow restores on one host generation:
+/// `shadowed_gfx115` or `shadowed_gfx12` (see `shadow.rs`).
+#[proc_macro]
+pub fn shadowed_ranges(input: TokenStream) -> TokenStream {
+    let (generation, path) = match arguments(input) {
+        Ok((Some(generation), path)) => (generation, path),
+        Ok((None, _)) => return fail("shadowed_ranges!: name a generation".into()),
+        Err(message) => return fail(format!("shadowed_ranges!: {message}")),
+    };
+    match shadow::generate(&generation, &path) {
+        Ok(out) => out.parse().unwrap_or_else(|error| {
+            fail(format!("shadowed_ranges!({generation}): generated code does not parse: {error}"))
+        }),
+        Err(message) => fail(format!("shadowed_ranges!({generation}): {message}")),
+    }
 }

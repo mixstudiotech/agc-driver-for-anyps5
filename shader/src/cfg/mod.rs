@@ -1,4 +1,5 @@
 pub mod computed;
+pub mod liveness;
 pub mod sources;
 
 use crate::ir::opcodes::flag;

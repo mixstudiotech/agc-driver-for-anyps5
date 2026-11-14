@@ -19,5 +19,6 @@ Copyright Advanced Micro Devices, Inc.).
 | `packets/cp_pm4_table_data_gfx12.json` | `src/amd/packets/cp_pm4_table_data_gfx12.json` | CP packet layouts, gfx12 hosts |
 | `packets/pm4_it_opcodes_gfx11.h` | `src/amd/packets/pm4_it_opcodes_gfx11.h` | CP packet opcodes, gfx11 |
 | `packets/pm4_it_opcodes_gfx12.h` | `src/amd/packets/pm4_it_opcodes_gfx12.h` | CP packet opcodes, gfx12 |
+| `ac_shadowed_regs.c` | `src/amd/common/ac_shadowed_regs.c` | register ranges the CP register shadow restores (`Gfx11*ShadowRange`); the gfx12 ranges are derived from them and `gfx12.json` |
 
 To update, copy the same files from a newer Mesa and change the commit above.

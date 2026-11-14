@@ -242,6 +242,34 @@ pub(crate) fn guest_kernel_layout(desc: &DisplayBufferDesc) -> Result<KernelLayo
     kernel_equation(desc, Geometry::new(desc)?)
 }
 
+/// Addresses a display buffer the GPU rendered in place: the host's layout of it in swizzle
+/// mode `host_mode`, which must place it in the guest's bytes.
+pub(crate) fn host_kernel_layout(desc: &DisplayBufferDesc, host_mode: u32) -> Result<KernelLayout> {
+    let mut geometry = Geometry::new(desc)?;
+    if let Addressing::Tiled(guest) = &geometry.addressing {
+        let host = SurfaceLayout::host(&SurfaceDesc { swizzle_mode: host_mode, pipe_bank_xor: 0, ..*guest.desc() })?;
+        if !guest.same_placement(&host) {
+            return Err(Error::unsupported(format!(
+                "present: the host layout (mode {host_mode}) of a rendered display buffer does not keep its placement")));
+        }
+        geometry.addressing = Addressing::Tiled(host);
+    }
+    kernel_equation(desc, geometry)
+}
+
+/// Whether `host`, the layout of a colour target, is display buffer `desc` as VideoOut was told
+/// of it: one image of its extent and texel size.
+pub(crate) fn is_display_layout(desc: &DisplayBufferDesc, host: &SurfaceDesc) -> bool {
+    Format::of(desc.pixel_format).is_ok_and(|format| {
+        host.width == desc.width
+            && host.height == desc.height
+            && host.bytes_per_element == format.texel_bytes()
+            && host.mip_levels <= 1
+            && host.fragments <= 1
+            && !host.volume
+    })
+}
+
 /// How the display-conversion kernel addresses a display buffer and converts its texels: blocks
 /// of 2^log2 texels laid out `pitch` per row (linear rows are 1x1-texel blocks), and inside a
 /// block an offset whose bit k is the parity of `masks[k]` and the packed coordinate
@@ -276,25 +304,6 @@ impl KernelLayout {
             .wrapping_shl(self.log2_block_bytes);
         u64::from(block.wrapping_add(in_block))
     }
-}
-
-/// The kernel's view of `desc`, checked against the layout on the last row, the last column and
-/// a diagonal. PQ and half-float buffers, and layouts the kernel's equation cannot express, are
-/// unsupported.
-/// Addresses the uncompressed host render surface, using its actual host swizzle equation.
-pub(crate) fn host_kernel_layout(desc: &DisplayBufferDesc, surface: &SurfaceLayout) -> Result<KernelLayout> {
-    let format = Format::of(desc.pixel_format)?;
-    let shape = surface.desc();
-    if shape.bytes_per_element != format.texel_bytes() || desc.width > shape.width || desc.height > shape.height {
-        return Err(Error::invalid("present: the host surface does not contain the display buffer"));
-    }
-    kernel_equation(desc, Geometry { format, addressing: Addressing::Tiled(surface.clone()), size: surface.size_bytes() as usize })
-}
-
-/// Diagnostic byte view of the first dword of each element, without interpreting its format.
-pub(crate) fn diagnostic_host_layout(desc: &DisplayBufferDesc, surface: &SurfaceLayout) -> Result<KernelLayout> {
-    if surface.desc().bytes_per_element < 4 { return Err(Error::unsupported("a diagnostic dword view needs elements of at least four bytes")); }
-    kernel_equation(desc, Geometry { format: Format { encoding: Encoding::Unorm8, red_low: true }, addressing: Addressing::Tiled(surface.clone()), size: surface.size_bytes() as usize })
 }
 
 fn kernel_equation(desc: &DisplayBufferDesc, geometry: Geometry) -> Result<KernelLayout> {

@@ -18,13 +18,17 @@
 //   24-25 destination base  26 destination row pitch in bytes
 //   27-28 canvas width, height  29-30 rectangle x, y  31-32 rectangle width, height
 //   33   fill pixel  34 bar pixel  35-36 x and y steps (16.16)  37-38 source width, height
-//   39   flags: bit 0 blend over the destination
+//   39   flags: bit 0 blend over the destination; bit 1 read the source through the image
+//        descriptor instead of at an address computed from dwords 0-23
+//   40-47 the host's image descriptor of the source, its channels unsigned integers: a surface
+//        the colour block compresses is read through its metadata
 // s2, s3: group id x, y.  v0: thread id x.
 
   .text
   s_load_dwordx16 s[8:23], s[0:1], 0x0
   s_load_dwordx16 s[24:39], s[0:1], 0x40
   s_load_dwordx8 s[40:47], s[0:1], 0x80
+  s_load_dwordx8 s[60:67], s[0:1], 0xa0
   s_waitcnt lgkmcnt(0)
   s_cmp_ge_u32 s3, s36
   s_cbranch_scc1 done
@@ -72,6 +76,26 @@ sample:
   s_lshr_b32 s54, s54, 16
   s_add_u32 s55, s46, -1
   s_min_u32 s54, s54, s55
+  s_and_b32 s55, s47, 2
+  s_cmp_eq_u32 s55, 0
+  s_cbranch_scc1 address
+  // the texel through the image descriptor: four unsigned channels, low bits first,
+  // put back together as the dword they are stored as
+  v_mov_b32 v5, s54
+  image_load v[13:16], v[4:5], s[60:67] dmask:0xf dim:SQ_RSRC_IMG_2D
+  s_waitcnt vmcnt(0)
+  s_cmp_ge_u32 s15, 2
+  s_cbranch_scc1 ten_bit_channels
+  v_lshl_or_b32 v13, v14, 8, v13
+  v_lshl_or_b32 v13, v15, 16, v13
+  v_lshl_or_b32 v13, v16, 24, v13
+  s_branch texel
+ten_bit_channels:
+  v_lshl_or_b32 v13, v14, 10, v13
+  v_lshl_or_b32 v13, v15, 20, v13
+  v_lshl_or_b32 v13, v16, 30, v13
+  s_branch texel
+address:
   v_and_b32 v5, 0xfff, v4
   s_and_b32 s55, s54, 0xfff
   s_lshl_b32 s55, s55, 12
@@ -153,6 +177,7 @@ sample:
   v_add_co_ci_u32 v9, vcc, 0, v9, vcc
   global_load_dword v13, v[8:9], off
   s_waitcnt vmcnt(0)
+texel:
   s_cmp_eq_u32 s15, 1
   s_cbranch_scc1 swap
   s_cmp_eq_u32 s15, 2

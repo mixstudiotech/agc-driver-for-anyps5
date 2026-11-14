@@ -1,6 +1,5 @@
 //! libSceAgc's register defaults, packet queries, semaphore memory and the other functions
-//! that record nothing (PLAN P3.4 step 2): as the console library does them, with the SDK's
-//! signatures (D19).
+//! that record nothing: as the console library does them, with the SDK's signatures.
 
 use super::report;
 use crate::agc::defaults_data::{self, Table, INTERNAL, PUBLIC};
@@ -98,7 +97,7 @@ fn default_context() -> &'static [u32; 0x400] {
 }
 
 // `getDefaultCxState(dst, first, end)` checks `first < end <= 0x400` and passes the SDK's
-// default-state word last (D19).
+// default-state word last.
 agc_export! { fn sceAgcGetDefaultCxStateFlat(destination: *mut u32, first: u32, end: u32, _state: u32) -> i32 {
     if destination.is_null() {
         return 0x8089_0001_u32 as i32;
@@ -112,18 +111,30 @@ agc_export! { fn sceAgcGetDefaultCxStateFlat(destination: *mut u32, first: u32, 
     0
 } }
 
+/// The register-defaults version the title initialized Agc with (`sceAgcInit`), for the queue's
+/// default state; `u32::MAX` until initialized.
+static SDK_VERSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// The register-defaults version the title initialized Agc with.
+pub fn sdk_version() -> Option<usize> {
+    let version = SDK_VERSION.load(std::sync::atomic::Ordering::Acquire);
+    (version < 14).then_some(version as usize)
+}
+
 agc_export! { fn sceAgcInit_0090(state: *mut u32, version: u32) -> i32 {
     if state.is_null() || state as usize % 4 != 0 {
         report("sceAgcInit_0090", "null or misaligned state");
         return 0x8a6c_000a_u32 as i32;
     }
+    SDK_VERSION.store(version, std::sync::atomic::Ordering::Release);
     if version < 14 {
         defaults(version, false, "sceAgcInit_0090");
         defaults(version, true, "sceAgcInit_0090");
     }
-    // Recordings plan their draws against the device: it opens before the first one.
+    // Recordings write host commands for the device: it opens before the first one.
     if let Err(failure) = crate::agc::driver::Driver::get().host() {
         report("sceAgcInit_0090", &failure.message);
+        return crate::agc::driver::interface::result::FAILED;
     }
     0
 } }
@@ -158,10 +169,10 @@ agc_export! { fn sceAgcGetPacketSize(packet: *const u32) -> u32 {
         report("sceAgcGetPacketSize", "null or misaligned packet");
         return 0;
     }
-    // SAFETY: the title passes a packet it recorded.
-    match unsafe { super::agc().target.command_dwords(packet) } {
-        Some(dwords) => dwords,
-        None => {
+    // SAFETY: the title passes a packet it recorded: a host PM4 header.
+    match unsafe { crate::agc::cmd::view::PacketHeader::read(packet) } {
+        Ok(header) => header.dwords() as u32,
+        Err(_) => {
             report("sceAgcGetPacketSize", "source pointer is not a PM4 packet");
             0
         }
@@ -216,7 +227,7 @@ agc_export! { fn sceAgcGetDataPacketPayloadRange(range: *mut MemoryRange, packet
 } }
 
 /// The semaphore labels (`sceAgcSetAmmSemaphoreMemory`): 32 bytes apart. Claimed once with CAS
-/// on the size, then published with the address (D13: no locks).
+/// on the size, then published with the address.
 static SEMAPHORE_BYTES: AtomicU64 = AtomicU64::new(0);
 static SEMAPHORE_MEMORY: AtomicU64 = AtomicU64::new(0);
 

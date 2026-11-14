@@ -101,19 +101,25 @@ impl KmtFenceWait<'_> {
             return Err(Error::new(ErrorKind::System, "CreateEventW failed"));
         }
         let event = Event(handle);
+        self.notify(target, event.0)?;
+        Ok(event)
+    }
+
+    /// Registers an asynchronous notification; this call does not wait for the GPU. The owner
+    /// retains the event until the device and its pending notifications have been destroyed.
+    pub(super) fn notify(&self, target: u64, event: HANDLE) -> Result<()> {
         let request = D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU {
             hDevice: self.device,
             ObjectCount: 1,
             ObjectHandleArray: &self.fence.object,
             FenceValueArray: &target,
-            hAsyncEvent: event.0,
+            hAsyncEvent: event,
             ..Default::default()
         };
         Kmt::status(
             unsafe { D3DKMTWaitForSynchronizationObjectFromCpu(&request) },
             "WaitForSynchronizationObjectFromCpu",
-        )?;
-        Ok(event)
+        )
     }
 
     fn wait(&self, armed: Event, timeout: Duration) -> bool {

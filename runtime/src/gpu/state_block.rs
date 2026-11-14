@@ -69,21 +69,6 @@ impl AttributeRing {
         ((self.bytes_per_se >> ATTRIBUTE_RING_BASE_SHIFT) - 1) | L1_POLICY
     }
 
-    /// The gfx11 V# translated NGG shaders store parameters through: 16-byte swizzle,
-    /// index stride 32, 32_32_32_32_FLOAT, STRIDE = 16 bytes per exported parameter.
-    pub fn descriptor(&self, parameters: u32) -> [u32; 4] {
-        const SWIZZLE_16_BYTES: u32 = 3 << 30;
-        const DST_SEL_XYZW: u32 = 0xfac;
-        const FORMAT_32_32_32_32_FLOAT: u32 = 63 << 12;
-        const INDEX_STRIDE_32: u32 = 2 << 21;
-        let stride = 16u32.saturating_mul(parameters.max(1));
-        [
-            self.address as u32,
-            crate::amd::descriptors::buffer_word1(self.address, stride) | SWIZZLE_16_BYTES,
-            self.total_bytes(),
-            DST_SEL_XYZW | FORMAT_32_32_32_32_FLOAT | INDEX_STRIDE_32,
-        ]
-    }
 }
 
 /// PA_SC_TILE_STEERING_OVERRIDE for gfx11/gfx11.5. Mesa writes the kernel's value
@@ -92,13 +77,6 @@ impl AttributeRing {
 /// recorded GFX11.5 device (`amdgpu_devices.c`, "strix1") reports 0, and the WDDM winsys in
 /// `references/mesa-wddm` never fills it. Nothing derives from chip topology.
 pub const TILE_STEERING_OVERRIDE: u32 = 0;
-
-/// PA_RATE_CNTL (VERTEX_RATE [3:0], PRIM_RATE [7:4]). radv, radeonsi and `ac_*` never write it
-/// on any gfx level, so Mesa runs with the gfx11 clear-state value the kernel loads at queue
-/// start: 0 (`clearstate_gfx11.h`, `gfx11_SECT_CONTEXT_def_2` entry for 0xa188, emitted by
-/// `gfx_v11_0_cp_gfx_start`). RS64 firmware does not shadow it (`ac_shadowed_regs.c:652`), so
-/// every submission writes it.
-pub const RATE_CNTL: u32 = 0;
 
 /// Inputs of the state block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -286,7 +264,7 @@ fn emit_attribute_ring(s: &mut PacketStream, ring: &AttributeRing) -> Result<()>
 }
 
 /// Rows 137-139 load radv's descriptor pointer into the merged-stage s[0:1] registers. The
-/// native path has no such table yet; the pointers are cleared so no earlier value survives.
+/// driver does not use that table, so the preamble clears those registers.
 fn emit_user_data_pointers(s: &mut PacketStream) -> Result<()> {
     s.set_run(SPI_SHADER_PGM_LO_GS, &[0, 0])?;
     s.set_run(SPI_SHADER_PGM_LO_HS, &[0, 0])

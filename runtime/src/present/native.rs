@@ -38,7 +38,7 @@ pub fn conversion_stream(
     params: u64,
     groups: [u32; 3],
 ) -> Result<Vec<u32>> {
-    conversion_passes(artifact, code, &[(params, groups)])
+    conversion_passes(artifact, code, &[(params, groups)], false)
 }
 
 /// [`conversion_stream`] with one dispatch per pass, in order (the main buffer, then the overlay
@@ -48,11 +48,12 @@ pub fn conversion_passes(
     artifact: &ShaderArtifact,
     code: u64,
     passes: &[(u64, [u32; 3])],
+    compute: bool,
 ) -> Result<Vec<u32>> {
     let Some(&(first, _)) = passes.first() else {
         return Err(Error::invalid("present: a conversion needs a pass"));
     };
-    let mut stream = PacketStream::new();
+    let mut stream = if compute { PacketStream::new_compute() } else { PacketStream::new() };
     stream.acquire_mem_global(INVALIDATE_READ_CACHES)?;
     for (dword, values) in [
         (host::COMPUTE_START.dword, vec![0, 0, 0]),

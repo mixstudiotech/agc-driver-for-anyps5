@@ -512,6 +512,7 @@ fn lds_parameter_loads_wait_for_memory_reading_their_vgpr_on_gfx11() {
                     guest_pc: 0,
                     instructions: vec![load.clone(), lds(vdst)],
                     dynamic_entry: false,
+                    ..LoweredBlock::default()
                 }],
                 dispatch: None,
                 preconverted: Vec::new(),

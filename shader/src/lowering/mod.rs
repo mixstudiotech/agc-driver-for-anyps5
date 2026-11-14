@@ -1,18 +1,28 @@
+pub mod apertures;
 pub(crate) mod bvh;
 mod bvh8;
 mod bvh_stack;
+mod clear_codes;
+mod clear_fill;
 pub mod computed;
+mod debug_probe;
 mod descriptors;
+mod emit;
 mod gds;
 mod interp;
 mod image_atomic;
 mod image_addresses;
+pub mod in_place;
+mod lds;
+mod memory_atomic;
 mod image_reports;
+pub use image_reports::{REPORT_READY, REPORT_STATE_OFFSET};
 mod dot2;
 mod mip_stats;
 pub(crate) mod ngg;
 pub(crate) mod pixel;
 mod pops;
+mod sampling;
 mod sdwa;
 mod spill;
 mod vector;
@@ -40,16 +50,23 @@ const SPILL_HEADROOM_SGPRS: u16 = 8;
 /// SGPRs the translation's other reservations take at most (an NGG attribute ring's descriptor
 /// and offset, a saved wave index).
 const RESERVED_SGPR_ESTIMATE: u16 = 8;
+use crate::cfg::liveness::Liveness;
 use descriptors::{DescriptorCache, DescriptorSlots};
 use ngg::{Kept, NggPlan};
 pub use ngg::{EPILOGUE_END_LABEL, EPILOGUE_LABEL};
 use pixel::{PixelInterface, PixelPlan, EXP_DUAL_SOURCE, EXP_MRT0, EXP_MRT1};
 use spill::SpillLanes;
+pub use spill::Spilling;
 /// Label of the block of code the translation runs before guest pc 0.
 pub const PROLOGUE_LABEL: u32 = 0xffff_ffe0;
 /// Labels inside a block start here, below [`PROLOGUE_LABEL`]: an instruction whose `pc` is one
 /// is that label's position.
 pub const LOCAL_LABEL_BASE: u32 = 0xf000_0000;
+/// The first of the labels counted up for a program ([`Ctx::fresh_label`]) instead of made
+/// from a pc: above the write reports' (`0xf800_0000` and a pc below 48 MiB, plus 3), below
+/// the tail slots' at `0xfc00_0000`.
+const FRESH_LABEL_BASE: u32 = 0xfb00_0004;
+const FRESH_LABEL_END: u32 = 0xfc00_0000;
 use waitcnt::WaitTracker;
 
 pub const SOPP_GFX11_WAITCNT: u16 = 0x09;
@@ -79,6 +96,7 @@ const SOP2_ADD_U32: u16 = 0x00;
 const SOP2_CSELECT_B32: u16 = 0x0a;
 const SOP2_AND_B32: u16 = 0x0e;
 const SOP2_OR_B32: u16 = 0x10;
+const SOP2_LSHR_B32: u16 = 0x20;
 const SOP2_LSHR_B64: u16 = 0x21;
 const SOP2_MUL_I32: u16 = 0x26;
 const SOP2_BFE_U32: u16 = 0x27;
@@ -86,6 +104,7 @@ const SOP2_MUL_HI_U32: u16 = 0x35;
 const VOP3_MBCNT_LO: u16 = 0x365;
 const VOP3_MBCNT_HI: u16 = 0x366;
 const SMEM_MEMTIME: u16 = 0x24;
+const IMAGE_ATOMIC_FCMPSWAP: u16 = 0x1d;
 /// PS5 shader clock ticks per 32 realtime (100 MHz) ticks: 2.23 GHz / 100 MHz = 22.3 = 715/32.
 const SHADER_CLOCKS_PER_32_REALTIME: u32 = 715;
 /// `s_bfe_u32` control for TG_SIZE bits 24:20, the wave's index in its workgroup.
@@ -120,7 +139,18 @@ pub struct LoweredBlock {
     pub instructions: Vec<Instruction>,
     /// Computed jumps may enter the block through the dispatch stub.
     pub dynamic_entry: bool,
+    /// The entry label of the subroutine the block is part of ([`crate::encode::outline`]): its
+    /// `s_setpc_b64` returns to whatever follows a call of that label.
+    pub routine: Option<u32>,
+    /// The block continues the one before it ([`LoweredProgram::split`]): the two came from one
+    /// lowered block, whose expansions the encoder keeps whole.
+    pub continues: bool,
 }
+
+/// Labels of the blocks [`LoweredProgram::split`] starts after a branch: nothing branches to
+/// them. They lie above the labels expansions make from a pc ([`LOCAL_LABEL_BASE`] and its
+/// quarters, pcs below 48 MiB) and below [`PROLOGUE_LABEL`].
+const SPLIT_LABEL_BASE: u32 = 0xff00_0000;
 
 /// The guest-to-host table behind the dispatch stub (see [`computed`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,8 +179,52 @@ impl LoweredProgram {
         self.blocks.iter().flat_map(|b| b.instructions.iter())
     }
 
+    /// Makes every block a basic block: a block ends after an instruction that branches, jumps
+    /// or ends the wave, and a label inside a block ([`LOCAL_LABEL_BASE`]) starts one, named by
+    /// that label. Lowering leaves each guest block whole, the branches and labels of its
+    /// expansions inside it; [`Self::successors`] sees only a block's last instruction, so
+    /// passes that follow control flow run on the split form. The dispatch and miss stubs stay
+    /// whole.
+    pub fn split(&mut self) {
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        let mut fresh = SPLIT_LABEL_BASE;
+        for block in std::mem::take(&mut self.blocks) {
+            if matches!(block.guest_pc, DISPATCH_LABEL | MISS_LABEL) {
+                blocks.push(block);
+                continue;
+            }
+            let (start, routine) = (blocks.len(), block.routine);
+            let part = |guest_pc: u32, continues: bool| LoweredBlock {
+                guest_pc,
+                instructions: Vec::new(),
+                dynamic_entry: false,
+                routine,
+                continues,
+            };
+            let mut current = part(block.guest_pc, block.continues);
+            current.dynamic_entry = block.dynamic_entry;
+            for inst in block.instructions {
+                let label = (LOCAL_LABEL_BASE..PROLOGUE_LABEL).contains(&inst.pc);
+                if label && !current.instructions.is_empty() {
+                    blocks.push(std::mem::replace(&mut current, part(inst.pc, true)));
+                }
+                let ends = inst.ends_block();
+                current.instructions.push(inst);
+                if ends {
+                    blocks.push(std::mem::replace(&mut current, part(fresh, true)));
+                    fresh += 1;
+                }
+            }
+            // A block that lowered to nothing keeps its label.
+            if !current.instructions.is_empty() || blocks.len() == start {
+                blocks.push(current);
+            }
+        }
+        self.blocks = blocks;
+    }
+
     /// Control-flow successors of each block, by index; the dispatch stub leads to every
-    /// dynamic entry and the miss stub.
+    /// dynamic entry and the miss stub, a subroutine's return to what follows each of its calls.
     pub fn successors(&self) -> Vec<Vec<usize>> {
         let index: HashMap<u32, usize> = self
             .blocks
@@ -159,11 +233,24 @@ impl LoweredProgram {
             .map(|(i, b)| (b.guest_pc, i))
             .collect();
         let count = self.blocks.len();
+        let mut returns: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (i, block) in self.blocks.iter().enumerate() {
+            let called = block.instructions.last().filter(|last| last.is_host_call());
+            if let Some(routine) = called.and_then(|call| call.branch_target) {
+                if i + 1 < count {
+                    returns.entry(routine).or_default().push(i + 1);
+                }
+            }
+        }
         self.blocks
             .iter()
             .enumerate()
             .map(|(i, block)| {
                 let mut next = Vec::new();
+                if block.instructions.last().is_some_and(Instruction::is_host_return) {
+                    let sites = block.routine.and_then(|routine| returns.get(&routine));
+                    return sites.cloned().unwrap_or_default();
+                }
                 if block.guest_pc == DISPATCH_LABEL {
                     next.extend(
                         self.blocks
@@ -237,25 +324,46 @@ pub struct Lowerer {
     options: CompileOptions,
     precision: PrecisionMode,
     guest_code_address: Option<u64>,
+    inline_data: Option<crate::InlineData>,
     descriptor_lut: Option<u64>,
     preconvert_user_descriptors: bool,
+    native_dcc: bool,
     pixel: PixelInterface,
     attribute_ring: Option<crate::AttributeRingAbi>,
     gds_buffer: Option<u64>,
     mip_stats_table: Option<u64>,
     image_reports: Option<u64>,
+    clear_table: Option<u64>,
+    clear_codes: bool,
+    descriptor_passes: u8,
+    in_place_descriptors: bool,
+    spilling: Spilling,
+    converted_images: bool,
+    link_cell: Option<crate::link_requests::LinkCell>,
     /// A merged LS-HS program ([`crate::VertexStage::LsHs`]).
     hull: bool,
+    /// What feeds the ES part of an NGG program ([`crate::EsInput`]).
+    es_input: crate::EsInput,
+    /// The shader debugger's breakpoints ([`crate::debug_probe`]), and the LDS a workgroup has.
+    debug_probe: Option<crate::debug_probe::DebugProbe>,
+    lds_bytes: u32,
 }
 
 /// What the blocks of one program share.
 #[derive(Clone, Copy)]
 struct Shared<'a> {
     dispatch: Option<u8>,
+    /// The program's link cell, when its dispatch stub is the wide one.
+    link_cell: Option<crate::link_requests::LinkCell>,
     /// The VGPR whose lanes hold spilled SGPRs ([`spill`]).
     spill_vgpr: Option<u8>,
+    /// Every borrowed SGPR is saved, dead or not ([`Spilling::Checked`]).
+    keep_dead: bool,
+    /// The next label [`Ctx::fresh_label`] gives.
+    labels: &'a std::cell::Cell<u32>,
     descriptors: Option<DescriptorSlots>,
     preconverted: &'a [ResourceBinding],
+    in_place: &'a in_place::InPlacePlan,
     pixel: Option<&'a PixelPlan>,
     ngg: Option<NggPlan>,
     wave_index: Option<Kept>,
@@ -263,6 +371,7 @@ struct Shared<'a> {
     private_buffer: bool,
     /// Buffer accesses addressed by the scratch wave offset ([`wave_offset`]).
     private: &'a std::collections::BTreeSet<u32>,
+    debug_probe: Option<debug_probe::ProbePlan>,
 }
 
 pub(crate) struct Ctx<'r> {
@@ -279,6 +388,8 @@ pub(crate) struct Ctx<'r> {
     pub guest_base: Option<u64>,
     /// Where the program's words, linked regions included, lie in guest memory.
     pub layout: &'r CodeLayout,
+    pub inline_data: Option<crate::InlineData>,
+    pub descriptor_uses: &'r [crate::ir::DescriptorUse],
     pub flow: &'r ComputedFlow,
     /// First of the [`DISPATCH_SGPRS`] SGPRs, when the program has dynamic jumps.
     pub dispatch: Option<u8>,
@@ -290,6 +401,10 @@ pub(crate) struct Ctx<'r> {
     pub descriptor_cache: DescriptorCache,
     /// User-SGPR descriptors the runtime converts before the dispatch or draw.
     pub preconverted: &'r [ResourceBinding],
+    /// Descriptors converted once where loaded ([`in_place`]), and those of the block's loads
+    /// still waiting for their data.
+    pub in_place: &'r in_place::InPlacePlan,
+    pub in_place_pending: Vec<(Instruction, in_place::Descriptor)>,
     /// gfx11+ pixel shaders.
     pub pixel: Option<&'r PixelPlan>,
     /// Dual-source blending: the first of the block's MRT0/MRT1 exports, held until the second.
@@ -304,16 +419,45 @@ pub(crate) struct Ctx<'r> {
     pub gds: Option<u64>,
     /// The texture LOD statistics table pixel shaders count samples in ([`mip_stats`]).
     pub mip_stats: Option<u64>,
-    /// The table images found at run time are reported through ([`image_reports`]), and the
-    /// program's descriptor uses, which say which images those are.
-    pub image_reports: Option<(u64, &'r [crate::ir::DescriptorUse])>,
+    /// The table to which run-time T# conversions report their guest descriptors.
+    pub image_reports: Option<u64>,
+    /// T# conversions in this block that could not allocate report registers.
+    pub missed_image_reports: usize,
+    /// The table of the render targets whose metadata fill programs clear ([`clear_fill`]).
+    pub clear_table: Option<u64>,
+    /// Fill programs translate the PS5's DCC clear codes ([`clear_codes`]).
+    pub clear_codes: bool,
+    /// Runs of each T# conversion ([`crate::ShaderInterface::descriptor_passes`]).
+    pub descriptor_passes: u8,
+    /// Where the miss stub reports the target it could not map ([`crate::link_requests`]).
+    pub link_cell: Option<crate::link_requests::LinkCell>,
     /// gfx11 programs with indexed private-segment accesses: every private access goes
     /// through the wave's scratch with a buffer instruction
     /// ([`Ctx::private_buffer_access`]) instead of flat scratch.
     pub private_buffer: bool,
     /// SGPR spilling to VGPR lanes, for programs that leave too few SGPRs above their own.
     pub spill: Option<SpillLanes>,
+    /// The scalar registers that hold a value a later instruction reads, where the code being
+    /// emitted stands ([`crate::cfg::liveness`]); all of them where that is not known. An
+    /// expansion that borrows SGPRs saves only these ([`spill`]).
+    pub live: u128,
+    /// Dead SGPRs are saved too ([`Spilling::Checked`]).
+    pub keep_dead: bool,
+    /// T#s take their host form from the report table's converted part
+    /// ([`crate::ShaderInterface::converted_images`]).
+    pub converted_images: bool,
+    labels: &'r std::cell::Cell<u32>,
+    /// The shader debugger's breakpoints, and what their probes record ([`debug_probe`]).
+    pub(crate) debug_probe: Option<debug_probe::ProbePlan>,
+    /// The region marks ([`flag::FOLD`], [`flag::COLD`]) of the instructions being emitted, and
+    /// the head marks the next one takes ([`Ctx::enter_region`]).
+    regions: u64,
+    region_heads: u64,
 }
+
+/// What [`Ctx::enter_region`] changed, for [`Ctx::leave_region`].
+#[derive(Clone, Copy)]
+pub(crate) struct Region(u64);
 
 impl Lowerer {
     pub fn new(options: CompileOptions, precision: PrecisionMode) -> Self {
@@ -321,21 +465,52 @@ impl Lowerer {
             options,
             precision,
             guest_code_address: None,
+            inline_data: None,
             descriptor_lut: None,
             preconvert_user_descriptors: false,
+            native_dcc: false,
             pixel: PixelInterface::default(),
             attribute_ring: None,
             gds_buffer: None,
             mip_stats_table: None,
             image_reports: None,
+            clear_table: None,
+            clear_codes: false,
+            descriptor_passes: 1,
+            in_place_descriptors: false,
+            spilling: Spilling::All,
+            converted_images: false,
+            link_cell: None,
             hull: false,
+            es_input: crate::EsInput::default(),
+            debug_probe: None,
+            lds_bytes: 0,
         }
+    }
+
+    pub fn with_inline_data(mut self, data: Option<crate::InlineData>) -> Self {
+        self.inline_data = data;
+        self
     }
 
     /// The program is a merged LS-HS (hull) program rather than an NGG one
     /// ([`crate::ShaderInterface::vertex_stage`]).
     pub fn with_vertex_stage(mut self, stage: crate::VertexStage) -> Self {
         self.hull = stage == crate::VertexStage::LsHs;
+        self
+    }
+
+    /// What feeds the ES part of an NGG program ([`crate::ShaderInterface::es_input`]).
+    pub fn with_es_input(mut self, input: crate::EsInput) -> Self {
+        self.es_input = input;
+        self
+    }
+
+    /// Probes at the shader debugger's breakpoints ([`crate::ShaderInterface::debug_probe`]),
+    /// in a program whose workgroups have `lds_bytes` of LDS.
+    pub fn with_debug_probe(mut self, probe: Option<crate::debug_probe::DebugProbe>, lds_bytes: u32) -> Self {
+        self.debug_probe = probe;
+        self.lds_bytes = lds_bytes;
         self
     }
 
@@ -357,6 +532,49 @@ impl Lowerer {
     /// ([`crate::ShaderInterface::image_reports`]).
     pub fn with_image_reports(mut self, address: Option<u64>) -> Self {
         self.image_reports = address;
+        self
+    }
+
+    /// The runtime's clear table ([`crate::ShaderInterface::clear_table`]).
+    pub fn with_clear_table(mut self, address: Option<u64>) -> Self {
+        self.clear_table = address;
+        self
+    }
+
+    /// Fill programs translate clear codes ([`crate::ShaderInterface::clear_codes`]).
+    pub fn with_clear_codes(mut self, translate: bool) -> Self {
+        self.clear_codes = translate;
+        self
+    }
+
+    /// Each T# conversion runs `passes` times ([`crate::ShaderInterface::descriptor_passes`]).
+    pub fn with_descriptor_passes(mut self, passes: u8) -> Self {
+        self.descriptor_passes = passes.max(1);
+        self
+    }
+
+    /// Descriptors converted once where loaded ([`crate::ShaderInterface::in_place_descriptors`]).
+    pub fn with_in_place_descriptors(mut self, in_place: bool) -> Self {
+        self.in_place_descriptors = in_place;
+        self
+    }
+
+    /// T#s take their host form from the report table
+    /// ([`crate::ShaderInterface::converted_images`]).
+    pub fn with_converted_images(mut self, converted: bool) -> Self {
+        self.converted_images = converted;
+        self
+    }
+
+    /// Which borrowed SGPRs keep their values ([`crate::ShaderInterface::spilling`]).
+    pub fn with_spilling(mut self, spilling: Spilling) -> Self {
+        self.spilling = spilling;
+        self
+    }
+
+    /// The program's link cell ([`crate::ShaderInterface::link_cell`]).
+    pub fn with_link_cell(mut self, cell: Option<crate::link_requests::LinkCell>) -> Self {
+        self.link_cell = cell;
         self
     }
 
@@ -401,11 +619,25 @@ impl Lowerer {
         self
     }
 
+    /// Converted T#s keep the title's DCC metadata ([`crate::ShaderInterface::native_dcc`]).
+    pub fn with_native_dcc(mut self, native: bool) -> Self {
+        self.native_dcc = native;
+        self
+    }
+
     pub fn lower(
         &self,
         ir: &ShaderIr,
         regs: &mut RegisterAllocator,
     ) -> Result<LoweredProgram, CompileError> {
+        self.lower_with_report_count(ir, regs).map(|(program, _)| program)
+    }
+
+    pub(crate) fn lower_with_report_count(
+        &self,
+        ir: &ShaderIr,
+        regs: &mut RegisterAllocator,
+    ) -> Result<(LoweredProgram, usize), CompileError> {
         let target = self.options.target;
         self.reject_streamout(ir)?;
         pops::check(ir, target, self.options.stage)?;
@@ -433,18 +665,38 @@ impl Lowerer {
             true => SPILL_HEADROOM_SGPRS + u16::from(bvh::SCRATCH_SGPRS.max(bvh8::SCRATCH_SGPRS)),
             false => SPILL_HEADROOM_SGPRS,
         };
-        if target.is_gfx11_plus()
-            && regs.free_sgprs()
-                < self.descriptor_slot_sgprs(ir) + RESERVED_SGPR_ESTIMATE + headroom
-        {
+        let needed = self.descriptor_slot_sgprs(ir) + RESERVED_SGPR_ESTIMATE + headroom;
+        // The shader debugger's probes, before the translation's own reservations: what a wave
+        // keeps for them takes SGPRs only where those keep their room.
+        let probes = self
+            .debug_probe
+            .map(|probe| debug_probe::ProbePlan::new(probe, self.options.stage, target, regs, needed, ir.metadata.user_sgpr_count, self.lds_bytes))
+            .transpose()?;
+        if target.is_gfx11_plus() && regs.free_sgprs() < needed {
             spill_vgpr = regs.reserve_program_vgprs(1).ok();
         }
         let descriptors = self.reserve_descriptor_slots(ir, regs, spill_vgpr.is_some())?;
         let preconverted = match descriptors {
             Some(_) if self.preconvert_user_descriptors => {
                 descriptors::pure_user_descriptors(ir, self.options.wave64())
+                    .into_iter()
+                    // The report needs the original T# and the shader sees its actual address.
+                    .filter(|binding| {
+                        self.image_reports.is_none() || binding.kind != ResourceKind::ImageDescriptor
+                    })
+                    .collect()
             }
             _ => Vec::new(),
+        };
+        // Pixel shader samples measure their LOD from the guest T# ([`mip_stats`]).
+        let lod_statistics = self.options.stage == ShaderStage::Fragment
+            && self.mip_stats_table.is_some()
+            && target != TargetIsa::Gfx1013;
+        let in_place = match descriptors {
+            Some(_) if self.in_place_descriptors => {
+                in_place::plan(ir, self.options.wave64(), lod_statistics, ir.metadata.user_sgpr_count, &preconverted)
+            }
+            _ => in_place::InPlacePlan::default(),
         };
         let pixel = match self.options.stage {
             ShaderStage::Fragment if target.is_gfx11_plus() => {
@@ -453,19 +705,7 @@ impl Lowerer {
             _ => None,
         };
         let ngg = match self.options.stage {
-            ShaderStage::Vertex if self.hull => {
-                if target.is_gfx12() {
-                    return Err(match ir.instructions.first() {
-                        Some(first) => unsupported(
-                            first,
-                            target,
-                            "merged LS-HS (hull) programs are not supported on gfx12",
-                        ),
-                        None => CompileError::Unsupported,
-                    });
-                }
-                None
-            }
+            ShaderStage::Vertex if self.hull => None,
             ShaderStage::Vertex if target.is_gfx11_plus() => Some(NggPlan::new(
                 ir,
                 regs,
@@ -476,7 +716,7 @@ impl Lowerer {
             _ => None,
         };
         let wave_index = match self.options.stage {
-            ShaderStage::Compute if target.is_gfx11_plus() && ir.metadata.uses_wave_id => {
+            ShaderStage::Compute if target != TargetIsa::Gfx1013 && ir.metadata.uses_wave_id => {
                 Some(match regs.reserve_sgprs(1) {
                     Some(sgpr) => Kept::Sgpr(sgpr),
                     None if spill_vgpr.is_some() => {
@@ -496,19 +736,30 @@ impl Lowerer {
             }
             _ => None,
         };
+        let mut descriptors = descriptors;
+        if let Some(slots) = descriptors.as_mut() {
+            self.reserve_last_slot(ir, regs, slots)?;
+        }
         // The reservations took more than estimated: spill too, before any transient SGPR.
         if spill_vgpr.is_none() && target.is_gfx11_plus() && regs.free_sgprs() < headroom {
             spill_vgpr = regs.reserve_program_vgprs(1).ok();
         }
         // The dispatch stub's SGPRs are transient ones, or the last few when the program's
         // own end too high for those.
+        let mut link_cell = self.link_cell.filter(|_| target != TargetIsa::Gfx1013 && ir.flow.has_dynamic_jumps());
         let dispatch = match ir.flow.has_dynamic_jumps() {
             true => {
-                let count = match ir.layout.regions.is_empty() {
-                    true => DISPATCH_SGPRS,
-                    false => LINKED_DISPATCH_SGPRS,
-                };
-                regs.scratch_sgprs(count).or_else(|| regs.top_sgprs(count))
+                let mut take = |count: u8| regs.scratch_sgprs(count).or_else(|| regs.top_sgprs(count));
+                // A program with a link cell takes the wide stub, which keeps the target; one
+                // without room for it goes without the cell.
+                match (ir.layout.regions.is_empty(), link_cell) {
+                    (true, None) => take(DISPATCH_SGPRS),
+                    (true, Some(_)) => take(LINKED_DISPATCH_SGPRS).or_else(|| {
+                        link_cell = None;
+                        take(DISPATCH_SGPRS)
+                    }),
+                    (false, _) => take(LINKED_DISPATCH_SGPRS),
+                }
             }
             false => None,
         };
@@ -522,39 +773,68 @@ impl Lowerer {
             ..ir.layout.clone()
         };
         // gfx11 and later load no scratch wave offset: what the program does with gfx10's.
-        let wave_offset = regs.scratch_wave_offset_sgpr().filter(|&sgpr| {
-            target.is_gfx11_plus() && ir.metadata.live_in_scalar & (1 << sgpr) != 0
-        });
+        // A linked callee can consume this input even when the caller's ordinary CFG live-in
+        // mask omits it. The lifetime analysis follows those call edges itself.
+        let wave_offset = regs.scratch_wave_offset_sgpr().filter(|_| target.is_gfx11_plus());
         let scratch = match wave_offset {
             Some(sgpr) => {
                 wave_offset::WaveOffsetUses::find(ir, self.options.wave64(), sgpr, target)?
             }
             None => wave_offset::WaveOffsetUses::default(),
         };
+        // What later instructions read, for the SGPRs expansions borrow: only a program that
+        // spills asks, and only where every read can be followed.
+        let labels = std::cell::Cell::new(FRESH_LABEL_BASE);
+        let wave64 = self.options.wave64();
+        let liveness = (self.spilling != Spilling::All && spill_vgpr.is_some() && Liveness::follows(ir))
+            .then(|| Liveness::of(ir, wave64));
         let shared = Shared {
             dispatch,
+            link_cell,
             spill_vgpr,
+            keep_dead: self.spilling == Spilling::Checked,
+            labels: &labels,
             descriptors,
             preconverted: &preconverted,
+            in_place: &in_place,
             pixel: pixel.as_ref(),
             ngg,
             wave_index,
             layout: &layout,
             private_buffer: indexes_private_segment(ir, &scratch.private, target),
             private: &scratch.private,
+            debug_probe: probes,
         };
         let static_reach = statically_reachable(ir);
         let mut prologue = self.context(regs, WaitTracker::new(true), mode, ir, shared);
+        if let (Some(plan), Some(first)) = (probes, ir.instructions.first()) {
+            prologue.debug_entry(first, plan)?;
+        }
         self.prologue(ir, &mut prologue, wave_offset.filter(|_| scratch.computed))?;
+        // A fill program the runtime gave the clear table: the pixels of the render target
+        // its buffer is the metadata of, before the fill itself (PLAN §13.3).
+        if let (Some(fill), Some(first)) = (ir.metadata.buffer_fill, ir.instructions.first()) {
+            prologue.clear_filled_target(first, fill)?;
+            prologue.translate_clear_codes(first, fill)?;
+        }
+        if let Some(first) = ir.instructions.first() {
+            // The prologue has read what the hardware loaded: from here on the guest's reads
+            // alone decide what is live.
+            if let Some(liveness) = &liveness {
+                prologue.live = liveness.entry().0;
+            }
+            prologue.convert_entry_descriptors(first)?;
+        }
         let prologue = prologue.out;
         let mut blocks: Vec<LoweredBlock> = Vec::new();
         let mut lowered: Vec<usize> = Vec::new();
+        let mut missed_image_reports = 0;
         for block in ir.blocks.iter().filter(|b| b.reachable) {
             let entry = block.id == 0 && block.predecessors.is_empty();
             let mut ctx = self.context(regs, WaitTracker::new(entry), mode, ir, shared);
-            let result = ir.instructions[block.instructions()]
-                .iter()
-                .try_for_each(|inst| ctx.lower_guest(&inline_scalar_literals(inst)))
+            let live = liveness.as_ref().map(|liveness| liveness.scalars(ir, block, wave64));
+            let result = ctx
+                .lower_block(&ir.instructions[block.instructions()], live.as_deref())
                 .and_then(|()| match ctx.pending_dual_source {
                     Some(_) => Err(unsupported(
                         &ir.instructions[block.end - 1],
@@ -576,12 +856,14 @@ impl Lowerer {
             }
             result?;
             lowered.push(block.id);
+            missed_image_reports += ctx.missed_image_reports;
             let mut instructions = ctx.out;
             drop_broken_clauses(target, &mut instructions);
             blocks.push(LoweredBlock {
                 guest_pc: block.start_pc,
                 instructions,
                 dynamic_entry: dispatch.is_some() && ir.flow.entries.contains(&block.start_pc),
+                ..LoweredBlock::default()
             });
         }
         if let (Some(deferred), Some(origin)) =
@@ -606,8 +888,26 @@ impl Lowerer {
                     guest_pc,
                     instructions,
                     dynamic_entry: false,
+                    ..LoweredBlock::default()
                 });
             }
+        }
+        if let (Some(plan), Some(origin)) = (probes, ir.instructions.first()) {
+            // The stop routine is entered by calls only: nothing may fall into it.
+            let before = blocks.iter().rev().find_map(|block| block.instructions.last());
+            if before.is_some_and(|last| last.falls_through() || last.is_host_call()) {
+                let mut guard = self.context(regs, WaitTracker::new(false), mode, ir, shared);
+                guard.lower_gfx1013(origin, F::Sopp, opcodes::SOPP_ENDPGM, Fields::Sopp { simm16: 0 })?;
+                blocks.push(LoweredBlock { guest_pc: debug_probe::STOP_LABEL - 4, instructions: guard.out, ..LoweredBlock::default() });
+            }
+            let mut stop = self.context(regs, WaitTracker::new(false), mode, ir, shared);
+            stop.debug_stop(origin, plan)?;
+            blocks.push(LoweredBlock {
+                guest_pc: debug_probe::STOP_LABEL,
+                instructions: stop.out,
+                routine: Some(debug_probe::STOP_LABEL),
+                ..LoweredBlock::default()
+            });
         }
         let mut program = LoweredProgram {
             target,
@@ -637,11 +937,13 @@ impl Lowerer {
                     guest_pc: DISPATCH_LABEL,
                     instructions: stub,
                     dynamic_entry: false,
+                    ..LoweredBlock::default()
                 },
                 LoweredBlock {
                     guest_pc: MISS_LABEL,
                     instructions: miss.out,
                     dynamic_entry: false,
+                    ..LoweredBlock::default()
                 },
             ]);
             program.dispatch = Some(DispatchTable {
@@ -666,10 +968,11 @@ impl Lowerer {
                     guest_pc: PROLOGUE_LABEL,
                     instructions: prologue,
                     dynamic_entry: false,
+                    ..LoweredBlock::default()
                 },
             );
         }
-        Ok(program)
+        Ok((program, missed_image_reports))
     }
 
     fn context<'r>(
@@ -692,12 +995,22 @@ impl Lowerer {
             mode,
             guest_base: shared.layout.base,
             layout: shared.layout,
+            // The runtime supplies immutable shader bytes. A shader that can write buffers
+            // or raw pointers has not established that contract for its own memory accesses;
+            // do not turn read-after-write into a read of the earlier copy.
+            inline_data: self.inline_data.filter(|_| !ir.metadata.descriptor_uses.iter()
+                .chain(&ir.metadata.pointer_uses).any(|used|
+                    used.access == crate::ir::DescriptorAccess::Written
+                    && matches!(used.kind, ResourceKind::BufferDescriptor | ResourceKind::ScalarMemoryPair))),
+            descriptor_uses: &ir.metadata.descriptor_uses,
             flow: &ir.flow,
             dispatch: shared.dispatch,
             private: shared.private,
             descriptors: shared.descriptors,
             descriptor_cache: DescriptorCache::default(),
             preconverted: shared.preconverted,
+            in_place: shared.in_place,
+            in_place_pending: Vec::new(),
             pixel: shared.pixel,
             pending_dual_source: None,
             ngg: shared.ngg,
@@ -711,14 +1024,27 @@ impl Lowerer {
                 .filter(|_| self.options.target != TargetIsa::Gfx1013),
             image_reports: self
                 .image_reports
-                .filter(|_| self.options.target != TargetIsa::Gfx1013)
-                .map(|table| (table, ir.metadata.descriptor_uses.as_slice())),
+                .filter(|_| self.options.target != TargetIsa::Gfx1013),
+            missed_image_reports: 0,
+            clear_table: self
+                .clear_table
+                .filter(|_| self.options.target != TargetIsa::Gfx1013),
+            clear_codes: self.clear_codes,
+            descriptor_passes: self.descriptor_passes,
+            link_cell: shared.link_cell,
             private_buffer: shared.private_buffer,
             spill: shared.spill_vgpr.map(|vgpr| {
                 let persistent = shared.ngg.map_or(0, |plan| plan.persistent_lanes);
                 let wave_id = u8::from(matches!(shared.wave_index, Some(Kept::Lane(_))));
                 SpillLanes::new(vgpr, persistent.max(wave_id))
             }),
+            live: u128::MAX,
+            keep_dead: shared.keep_dead,
+            converted_images: self.converted_images && self.options.target != TargetIsa::Gfx1013,
+            labels: shared.labels,
+            debug_probe: shared.debug_probe,
+            regions: 0,
+            region_heads: 0,
         }
     }
 
@@ -745,8 +1071,6 @@ impl Lowerer {
         }
     }
 
-    /// Slots for converted descriptors, reserved before any transient SGPR: the conversion
-    /// targets gfx11 and gfx11.5 (gfx10.3 reads PS5 descriptors as they are).
     /// SGPRs the descriptor slots of [`Self::reserve_descriptor_slots`] take, aligned as
     /// reservations are: those of the program's resource bindings.
     fn descriptor_slot_sgprs(&self, ir: &ShaderIr) -> u16 {
@@ -771,6 +1095,36 @@ impl Lowerer {
         .sum()
     }
 
+    /// The T# slot of a program that looks its T#s up ([`Self::looks_up_images`]), reserved
+    /// when nothing else is to be: the transient SGPRs then follow it, and an entry of the
+    /// table's converted part loads into the slot and the first eight of them. A program
+    /// without room keeps no slot and converts its T#s as without the lookup would fail to:
+    /// the reservation is refused as the others are.
+    fn reserve_last_slot(
+        &self,
+        ir: &ShaderIr,
+        regs: &mut RegisterAllocator,
+        slots: &mut DescriptorSlots,
+    ) -> Result<(), CompileError> {
+        let images = ir.metadata.bindings.iter().any(|b| b.kind == ResourceKind::ImageDescriptor);
+        if !self.looks_up_images() || !images || slots.table == descriptors::NO_SLOT {
+            return Ok(());
+        }
+        slots.tsharp = regs.reserve_sgprs(8).ok_or_else(|| match ir.instructions.first() {
+            Some(first) => unsupported(first, self.options.target, "descriptor conversion needs SGPRs above the shader's own"),
+            None => CompileError::Unsupported,
+        })?;
+        Ok(())
+    }
+
+    /// Whether T# conversions look the T# up in the report table's converted part.
+    fn looks_up_images(&self) -> bool {
+        self.converted_images && self.image_reports.is_some() && self.options.target != TargetIsa::Gfx1013
+    }
+
+    /// Slots for converted descriptors, reserved before any transient SGPR: the conversion
+    /// targets gfx11, gfx11.5 and gfx12 ([`crate::descriptors::HostDescriptors`]); gfx10.3 reads
+    /// PS5 descriptors as they are.
     fn reserve_descriptor_slots(
         &self,
         ir: &ShaderIr,
@@ -778,16 +1132,14 @@ impl Lowerer {
         spill: bool,
     ) -> Result<Option<DescriptorSlots>, CompileError> {
         let target = self.options.target;
-        let Some(address) = self.descriptor_lut.filter(|_| target.is_gfx11_plus()) else {
+        let converts = crate::descriptors::HostDescriptors::for_target(target).is_some();
+        let Some(address) = self.descriptor_lut.filter(|_| converts) else {
             return Ok(None);
         };
         let failed = |reason| match ir.instructions.first() {
             Some(first) => unsupported(first, target, reason),
             None => CompileError::Unsupported,
         };
-        if target.is_gfx12() {
-            return Err(failed("descriptor conversion covers gfx11 and gfx11.5"));
-        }
         if spill {
             return Ok(Some(DescriptorSlots {
                 tsharp: descriptors::NO_SLOT,
@@ -795,6 +1147,7 @@ impl Lowerer {
                 ssharp: descriptors::NO_SLOT,
                 table: descriptors::NO_SLOT,
                 address,
+                native_dcc: self.native_dcc,
             }));
         }
         // Only the slots the program's resource bindings use: a program with high SGPR
@@ -823,11 +1176,14 @@ impl Lowerer {
             })
         };
         Ok(Some(DescriptorSlots {
-            tsharp: reserve(images, 8)?,
+            // A program that looks its T#s up gets the slot after every other reservation
+            // ([`Self::reserve_last_slot`]).
+            tsharp: reserve(images && !self.looks_up_images(), 8)?,
             vsharp: reserve(buffers, 4)?,
             ssharp: reserve(samplers, 4)?,
             table: reserve(images || buffers, 2)?,
             address,
+            native_dcc: self.native_dcc,
         }))
     }
 
@@ -879,6 +1235,9 @@ impl Lowerer {
         ctx: &mut Ctx<'_>,
         wave_offset: Option<u8>,
     ) -> Result<(), CompileError> {
+        if let Some(first) = ir.instructions.first() {
+            ctx.architected_workgroup_ids(first)?;
+        }
         if self.options.stage == ShaderStage::Compute {
             self.unpack_thread_ids(ir, ctx);
         }
@@ -888,6 +1247,8 @@ impl Lowerer {
             }
             if self.hull {
                 ctx.hull_prologue(first, ir.metadata.live_in_vector)?;
+            } else if self.options.stage == ShaderStage::Vertex {
+                ctx.ngg_input_vgprs(first, ir.metadata.live_in_vector, self.es_input)?;
             }
             ctx.save_wave_index(first)?;
             ctx.set_second_half(first, ir.metadata.live_in_scalar)?;
@@ -953,9 +1314,36 @@ impl Lowerer {
 }
 
 impl Ctx<'_> {
-    pub fn push(&mut self, inst: Instruction) {
+    pub fn push(&mut self, mut inst: Instruction) {
+        inst.flags |= self.regions | std::mem::take(&mut self.region_heads);
         self.waits.record(self.target, &inst);
         self.out.push(inst);
+    }
+
+    /// A label of the program that no pc gives: for an expansion that needs more labels than
+    /// one pc has in its domain.
+    pub(crate) fn fresh_label(&self) -> u32 {
+        let label = self.labels.get();
+        debug_assert!(label < FRESH_LABEL_END, "the program's counted labels ran into the tail slots'");
+        self.labels.set(label + 1);
+        label
+    }
+
+    /// Marks what is emitted until [`Self::leave_region`] as one region of `kind`
+    /// ([`flag::FOLD`] or [`flag::COLD`]): a sequence complete in itself, entered at its first
+    /// instruction and left after its last (or by a branch to the label right after it), which
+    /// reads no PC. A region inside one of its own kind is part of it.
+    pub(crate) fn enter_region(&mut self, kind: u64) -> Region {
+        debug_assert!(kind == flag::FOLD || kind == flag::COLD);
+        let entered = kind & !self.regions;
+        self.regions |= entered;
+        self.region_heads |= entered << 1;
+        Region(entered)
+    }
+
+    pub(crate) fn leave_region(&mut self, region: Region) {
+        self.regions &= !region.0;
+        self.region_heads &= !(region.0 << 1);
     }
 
     /// Flushes f32 denormals until [`Ctx::leave_f32_flush`], for expansions of gfx1013
@@ -1461,18 +1849,64 @@ impl Ctx<'_> {
         }
     }
 
-    /// gfx11 merged LS-HS waves do not load gfx10's v3, the LS thread's index in its
+    /// gfx12 NGG waves load three GS VGPRs where gfx10 and gfx11 load five (radv
+    /// `declare_shader_args`): v0 the packed primitive, v1 the primitive ID (gfx10: v2), v2 the
+    /// vertex offsets 3-5, and the ES inputs from v3 (gfx10: v5), a vertex's instance ID right
+    /// after its vertex ID (gfx10: v8). The prologue moves what the program reads to where
+    /// gfx10 has it, highest first, so that no move overwrites a later one's source. The
+    /// packed primitive stays gfx12's (9-bit vertex fields): the PS5's passthrough programs
+    /// export it as they receive it.
+    pub(super) fn ngg_input_vgprs(
+        &mut self,
+        origin: &Instruction,
+        live_in_vector: u128,
+        es_input: crate::EsInput,
+    ) -> Result<(), CompileError> {
+        if !self.target.is_gfx12() {
+            return Ok(());
+        }
+        // (guest VGPR, gfx12 VGPR)
+        let moves: &[(u8, u8)] = match es_input {
+            crate::EsInput::Vertex => &[(8, 4), (5, 3), (2, 1)],
+            crate::EsInput::Domain => &[(8, 6), (7, 5), (6, 4), (5, 3), (2, 1)],
+        };
+        for &(guest, host) in moves {
+            if live_in_vector & (1 << guest) == 0 {
+                continue;
+            }
+            let fields = Fields::Vop1 {
+                vdst: Operand::Vgpr(guest),
+                src0: Operand::Vgpr(host),
+                ext: VopExt::None,
+            };
+            self.lower_gfx1013(origin, F::Vop1, opcodes::VOP1_MOV_B32, fields)?;
+        }
+        Ok(())
+    }
+
+    /// gfx11+ merged LS-HS waves do not load gfx10's v3, the LS thread's index in its
     /// threadgroup: when the program reads it, it is the wave's index (s5 bits 2:0, which gfx11
-    /// loads there instead of the scratch wave offset) times the wave size plus the lane's.
+    /// and gfx12 load there instead of the scratch wave offset) times the wave size plus the
+    /// lane's. gfx12 loads the instance ID into v3 itself, where gfx10 and gfx11 have it in v5
+    /// (radv `declare_vs_input_vgprs`): it moves first.
     pub(super) fn hull_prologue(
         &mut self,
         origin: &Instruction,
         live_in_vector: u128,
     ) -> Result<(), CompileError> {
         const LOCAL_INDEX_VGPR: u8 = 3;
+        const INSTANCE_ID_VGPR: u8 = 5;
         const TCS_WAVE_ID_SGPR: u8 = 5;
         const TCS_WAVE_ID_FIELD: u32 = 3 << 16;
-        if !self.target.is_gfx11() || live_in_vector & (1 << LOCAL_INDEX_VGPR) == 0 {
+        if self.target.is_gfx12() && live_in_vector & (1 << INSTANCE_ID_VGPR) != 0 {
+            let fields = Fields::Vop1 {
+                vdst: Operand::Vgpr(INSTANCE_ID_VGPR),
+                src0: Operand::Vgpr(LOCAL_INDEX_VGPR),
+                ext: VopExt::None,
+            };
+            self.lower_gfx1013(origin, F::Vop1, opcodes::VOP1_MOV_B32, fields)?;
+        }
+        if !self.target.is_gfx11_plus() || live_in_vector & (1 << LOCAL_INDEX_VGPR) == 0 {
             return Ok(());
         }
         let first_lane = self.transient_sgprs(origin, 1)?;
@@ -1502,32 +1936,89 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// gfx12 compute waves find their workgroup IDs in TTMP9 (X) and TTMP7 (Y in bits 15:0, Z
+    /// in 31:16) and TG_SIZE right after the user SGPRs (see [`crate::regalloc`]): the prologue
+    /// first moves TG_SIZE where gfx10 loads it, behind the enabled IDs, then writes the IDs
+    /// below it, before anything else can take those SGPRs.
+    fn architected_workgroup_ids(&mut self, origin: &Instruction) -> Result<(), CompileError> {
+        const TTMP_WORKGROUP_ID_X: u8 = 9;
+        const TTMP_WORKGROUP_ID_YZ: u8 = 7;
+        if self.stage != ShaderStage::Compute || !self.target.is_gfx12() {
+            return Ok(());
+        }
+        let s = Operand::Sgpr;
+        if let (Some(guest), Some(host)) = (self.regs.tg_size_sgpr(), self.regs.host_tg_size_sgpr()) {
+            if guest != host {
+                let fields = Fields::Sop1 { sdst: s(guest), src0: s(host) };
+                self.lower_gfx1013(origin, F::Sop1, SOP1_MOV_B32, fields)?;
+            }
+        }
+        let [x, y, z] = self.regs.workgroup_id_sgprs();
+        if let Some(x) = x {
+            let fields = Fields::Sop1 {
+                sdst: s(x),
+                src0: Operand::Ttmp(TTMP_WORKGROUP_ID_X),
+            };
+            self.lower_gfx1013(origin, F::Sop1, SOP1_MOV_B32, fields)?;
+        }
+        for (sgpr, opcode, src1) in [(y, SOP2_AND_B32, 0xffff), (z, SOP2_LSHR_B32, 16)] {
+            let Some(sgpr) = sgpr else { continue };
+            let fields = Fields::Sop2 {
+                sdst: s(sgpr),
+                src0: Operand::Ttmp(TTMP_WORKGROUP_ID_YZ),
+                src1: Operand::constant(src1),
+            };
+            self.lower_gfx1013(origin, F::Sop2, opcode, fields)?;
+        }
+        Ok(())
+    }
+
     /// The prologue's part for `s_get_waveid_in_workgroup`: the wave index from TG_SIZE (bits
-    /// 24:20). The translation enables TG_SIZE where the guest may not have, so the guest can
-    /// use that SGPR as its own before asking for the index; it is read before any guest code.
+    /// 24:20), or on gfx12 from TTMP8 (bits 29:25). The translation enables TG_SIZE where the
+    /// guest may not have, so the guest can use that SGPR as its own before asking for the
+    /// index; it is read before any guest code.
     fn save_wave_index(&mut self, origin: &Instruction) -> Result<(), CompileError> {
+        const TTMP_WAVE_ID: u8 = 8;
+        const TTMP_WAVE_ID_FIELD: u32 = 25 | (5 << 16);
         let Some(index) = self.wave_index else {
             return Ok(());
         };
-        let tg_size = self.regs.tg_size_sgpr().ok_or_else(|| {
-            unsupported(
-                origin,
-                self.target,
-                "the wave index needs the compute TG_SIZE SGPR",
-            )
-        })?;
+        let (source, field) = if self.target.is_gfx12() {
+            (Operand::Ttmp(TTMP_WAVE_ID), TTMP_WAVE_ID_FIELD)
+        } else {
+            let tg_size = self.regs.tg_size_sgpr().ok_or_else(|| {
+                unsupported(
+                    origin,
+                    self.target,
+                    "the wave index needs the compute TG_SIZE SGPR",
+                )
+            })?;
+            (Operand::Sgpr(tg_size), TG_SIZE_WAVE_ID)
+        };
         let destination = match index {
             Kept::Sgpr(sgpr) => sgpr,
             Kept::Lane(_) => self.transient_sgprs(origin, 1)?,
         };
         let extract = Fields::Sop2 {
             sdst: Operand::Sgpr(destination),
-            src0: Operand::Sgpr(tg_size),
-            src1: Operand::Literal(TG_SIZE_WAVE_ID),
+            src0: source,
+            src1: Operand::Literal(field),
         };
         self.lower_gfx1013(origin, F::Sop2, SOP2_BFE_U32, extract)?;
         if let Kept::Lane(lane) = index {
             self.write_lane(origin, Operand::Sgpr(destination), lane)?;
+        }
+        // gfx10.3 loaded the scratch wave offset one above where the guest reads it, behind
+        // the TG_SIZE just read: it moves down.
+        if let (Some(host), Some(guest)) = (
+            self.regs.host_scratch_wave_offset_sgpr(),
+            self.regs.scratch_wave_offset_sgpr(),
+        ) {
+            let fields = Fields::Sop1 {
+                sdst: Operand::Sgpr(guest),
+                src0: Operand::Sgpr(host),
+            };
+            self.lower_gfx1013(origin, F::Sop1, SOP1_MOV_B32, fields)?;
         }
         Ok(())
     }
@@ -1593,6 +2084,7 @@ impl Ctx<'_> {
         };
         let guest = if self.descriptors.is_some()
             && !self.is_preconverted(ResourceKind::BufferDescriptor, b.srsrc, 4)
+            && !self.in_place.host_form(inst.pc, ResourceKind::BufferDescriptor, b.srsrc)
         {
             self.converted_vsharp(inst, b.srsrc)?
         } else {
@@ -1681,9 +2173,16 @@ impl Ctx<'_> {
             memops::mtbuf(inst.opcode)
         }
         .ok_or_else(|| unsupported(inst, self.target, "unknown buffer opcode"))?;
+        // A float atomic the target lost becomes a compare-and-swap loop on the access
+        // (`memory_atomic`); the private segment's (`convert` false) has none.
+        let lost = match inst.family {
+            F::Mubuf if convert => memory_atomic::FloatAtomic::named(inst.opcode),
+            _ => None,
+        };
         let op = match info.translate(self.target) {
             Xlat::Op(op) => op,
             Xlat::Drop | Xlat::Same => return Ok(()),
+            _ if lost.is_some() => inst.opcode,
             _ => {
                 return Err(unsupported(
                     inst,
@@ -1710,12 +2209,17 @@ impl Ctx<'_> {
         if let (Some(_), Fields::Mubuf(b) | Fields::Mtbuf(b), true) =
             (self.descriptors, inst.fields, convert)
         {
-            if !self.is_preconverted(ResourceKind::BufferDescriptor, b.srsrc, 4) {
+            if !self.is_preconverted(ResourceKind::BufferDescriptor, b.srsrc, 4)
+                && !self.in_place.host_form(inst.pc, ResourceKind::BufferDescriptor, b.srsrc)
+            {
                 let converted = self.converted_vsharp(inst, b.srsrc)?;
                 if let Fields::Mubuf(b) | Fields::Mtbuf(b) = &mut lowered.fields {
                     b.srsrc = converted;
                 }
             }
+        }
+        if let (Xlat::No, Some(atomic)) = (info.translate(self.target), lost) {
+            return memory_atomic::lower(self, inst, lowered, atomic);
         }
         self.push(lowered);
         Ok(())
@@ -1731,9 +2235,16 @@ impl Ctx<'_> {
         let info = memops::flat(inst.opcode)
             .ok_or_else(|| unsupported(inst, self.target, "unknown FLAT opcode"))?;
         let Xlat::Op(op) = info.translate(self.target) else {
+            if let Some(atomic) = memory_atomic::FloatAtomic::named(inst.opcode) {
+                return memory_atomic::lower(self, inst, inst.clone(), atomic);
+            }
             return Err(unsupported(inst, self.target, "flat operation was removed"));
         };
         if let Fields::Flat(f) = &inst.fields {
+            // An address of the PS5's apertures means the LDS or the private segment there.
+            if self.target.is_gfx11_plus() && f.segment == FlatSegment::Flat {
+                return self.flat_aperture_store(inst, *f);
+            }
             if self.target.is_gfx11_plus() && f.lds {
                 return Err(unsupported(
                     inst,
@@ -1758,14 +2269,17 @@ impl Ctx<'_> {
             }
         }
         let Xlat::Op(op) = info.translate(self.target) else {
-            let reason = if info.flags & memops::DS_SRC2 != 0 {
-                "LDS src2 forms were removed in gfx10.3"
-            } else if info.flags & memops::DS_NOT_GFX12 != 0 {
-                "gfx12 removed the float compare-stores and ds_wrap_rtn_b32"
-            } else {
-                "GWS and GDS-only operations were removed in gfx12"
-            };
-            return Err(unsupported(inst, self.target, reason));
+            if info.flags & memops::DS_SRC2 != 0 {
+                return lds::src2(self, inst);
+            }
+            if info.flags & memops::DS_NOT_GFX12 != 0 {
+                return lds::compare_and_swap(self, inst);
+            }
+            return Err(unsupported(
+                inst,
+                self.target,
+                "GWS and GDS-only operations were removed in gfx12",
+            ));
         };
         let mut lowered = retarget(inst, op);
         if let Fields::Ds(d) = &mut lowered.fields {
@@ -1786,10 +2300,20 @@ impl Ctx<'_> {
         if info.flags & memops::img::BVH != 0 {
             return bvh::lower(self, inst);
         }
+        if info.translate(self.target) == Xlat::No {
+            if let Some(fine) = sampling::per_quad_derivatives(self, inst, info)? {
+                return self.image(&fine);
+            }
+            if let Some(gather) = sampling::gather_without_offset(self, inst, info)? {
+                return self.image(&gather);
+            }
+        }
+        // Float atomics the target lacks run on the image integer compare-and-swap (0x0b).
         let float_atomic = self.target.is_gfx11() && matches!(inst.opcode, 0x1e | 0x1f);
+        let float_cmpswap = self.target.is_gfx11_plus() && inst.opcode == IMAGE_ATOMIC_FCMPSWAP;
         let op = match info.translate(self.target) {
             Xlat::Op(op) => op,
-            _ if float_atomic => 0x0b,
+            _ if float_atomic || float_cmpswap => 0x0b,
             _ => return Err(unsupported(inst, self.target, "image operation is not available on the target")),
         };
         let mut lowered = retarget(inst, op);
@@ -1803,24 +2327,26 @@ impl Ctx<'_> {
             }
         }
         let image_dwords = if guest.r128 { 4 } else { 8 };
+        // A descriptor converted where loaded is already in host form ([`in_place`]).
+        let host_image = self.in_place.host_form(inst.pc, ResourceKind::ImageDescriptor, guest.srsrc);
+        let host_sampler = guest.uses_sampler
+            && self.in_place.host_form(inst.pc, ResourceKind::SamplerDescriptor, guest.ssamp);
         let convert_image = self.descriptors.is_some()
+            && !host_image
             && !self.is_preconverted(ResourceKind::ImageDescriptor, guest.srsrc, image_dwords);
-        // An image the program found at run time is reported where its T# is converted.
-        let report = self.image_reports.and_then(|(table, uses)| {
-            let found = |u: &crate::ir::DescriptorUse| {
-                u.pc == inst.pc && u.kind == ResourceKind::ImageDescriptor && u.source == crate::ir::DescriptorSource::Dynamic
-            };
-            uses.iter().any(found).then_some(table)
-        });
         let convert_sampler = self.descriptors.is_some()
             && guest.uses_sampler
+            && !host_sampler
             && !self.is_preconverted(ResourceKind::SamplerDescriptor, guest.ssamp, 4);
         let srsrc = match convert_image {
-            true => Some(self.converted_tsharp(inst, guest.srsrc, guest.r128, report)?),
+            true => Some(self.converted_tsharp(inst, guest.srsrc, guest.r128)?),
             false => None,
         };
         let ssamp = if convert_sampler {
             Some(self.converted_ssharp(inst, guest.ssamp)?)
+        } else if host_sampler {
+            // The conversion cleared an `_a` sample's lane bits as well.
+            None
         } else if info.flags & memops::img::ADJUST != 0 {
             Some(self.adjusted_sampler(inst)?)
         } else {
@@ -1836,12 +2362,17 @@ impl Ctx<'_> {
             }
         }
         image_addresses::pack(self, inst, &mut lowered)?;
-        if float_atomic {
-            image_atomic::lower(self, inst, lowered)
+        if float_cmpswap {
+            image_atomic::fcmpswap(self, inst, lowered)?;
+        } else if float_atomic {
+            image_atomic::lower(self, inst, lowered)?;
         } else {
             self.push(lowered);
-            Ok(())
         }
+        if matches!(guest.kind, MemKind::Store | MemKind::Atomic) {
+            self.report_written_image(inst, guest.srsrc, guest.r128)?;
+        }
+        Ok(())
     }
 
     /// Copies the sampler of a PS5 `_a` instruction into scratch SGPRs with the lane bits of
@@ -2136,17 +2667,23 @@ fn inline_scalar_literals(inst: &Instruction) -> Cow<'_, Instruction> {
     }
 }
 
-/// gfx11 programs whose private-segment accesses (`private`, by guest pc) include an indexed
-/// one, which flat scratch cannot express (see [`Ctx::private_buffer_access`]).
+/// gfx11+ programs whose private-segment accesses (`private`, by guest pc) include one flat
+/// scratch cannot express: an indexed one, a typed one (`tbuffer_*`, which converts formats) or
+/// an LDS-direct one (see [`Ctx::private_buffer_access`]). gfx12 names the hardware registers
+/// of the wave's scratch SCRATCH_BASE_LO/HI, with gfx11's IDs.
 fn indexes_private_segment(
     ir: &ShaderIr,
     private: &std::collections::BTreeSet<u32>,
     target: TargetIsa,
 ) -> bool {
-    target.is_gfx11()
+    target.is_gfx11_plus()
         && private.iter().any(|&pc| {
             let inst = ir.instruction_at(pc).map(|index| &ir.instructions[index]);
-            matches!(inst.map(|i| i.fields), Some(Fields::Mubuf(b) | Fields::Mtbuf(b)) if b.idxen)
+            match inst.map(|i| i.fields) {
+                Some(Fields::Mubuf(b)) => b.idxen || b.lds,
+                Some(Fields::Mtbuf(_)) => true,
+                _ => false,
+            }
         })
 }
 

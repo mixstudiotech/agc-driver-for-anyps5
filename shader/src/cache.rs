@@ -115,6 +115,11 @@ impl CacheKey {
         h.write_u32(interface.lds_bytes);
         h.write_u32(interface.scratch_bytes_per_lane);
         h.write_u64(interface.guest_code_address.unwrap_or(ABSENT));
+        if let Some(data) = interface.inline_data {
+            h.write_u64(data.guest_address);
+            h.write_u64(data.host_address);
+            h.write_u32(data.bytes);
+        }
         h.write_u64(optional(interface.ps_input_ena));
         h.write_u64(optional(interface.ps_input_addr));
         h.write_u64(optional(interface.ps_col_format));
@@ -128,9 +133,33 @@ impl CacheKey {
         h.write_u64(interface.gds_buffer.unwrap_or(ABSENT));
         h.write_u64(interface.mip_stats_table.unwrap_or(ABSENT));
         h.write_u64(interface.image_reports.unwrap_or(ABSENT));
+        h.write_u64(interface.clear_table.unwrap_or(ABSENT));
         h.write_u32(u32::from(
             interface.vertex_stage == crate::VertexStage::LsHs,
         ));
+        // Only when set, so that keys without it stay what they were.
+        if interface.native_dcc {
+            h.write_u32(1);
+        }
+        if interface.clear_codes {
+            h.write_u32(2);
+        }
+        if interface.in_place_descriptors {
+            h.write_u32(3);
+        }
+        match interface.outline {
+            crate::encode::outline::Outline::Off => {}
+            crate::encode::outline::Outline::Cold => h.write_u32(4),
+            crate::encode::outline::Outline::All => h.write_u32(5),
+        }
+        match interface.spilling {
+            crate::lowering::Spilling::All => {}
+            crate::lowering::Spilling::Live => h.write_u32(6),
+            crate::lowering::Spilling::Checked => h.write_u32(7),
+        }
+        if interface.converted_images {
+            h.write_u32(8);
+        }
         h.write_u64(hash_words(words));
         Self {
             hash: h.finish(),
@@ -357,6 +386,24 @@ mod tests {
         assert_eq!(cache.len(), 2);
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn immutable_inline_copies_keep_distinct_cached_programs() {
+        let words = [0xbe83_03ff, 0x1000_5004, 0xb002_0090, 0xbe80_1f00,
+            0x8000_ff00, 0x140, 0x8201_0180, 0xe03c_1000, 0x8000_0000, 0xbf81_0000];
+        let data = crate::InlineData { guest_address: 0x584100, host_address: 0x2_7000_0000, bytes: 0x400 };
+        let interface = ShaderInterface { guest_code_address: Some(data.guest_address),
+            inline_data: Some(data), descriptor_lut: Some(0x7_0000_0000), ..ShaderInterface::default() };
+        let compiler = Compiler::new(TargetIsa::Gfx115);
+        let options = options(TargetIsa::Gfx115, 64);
+        let mut cache = ArtifactCache::new();
+        let first = cache.get_or_compile_with_interface(&compiler, &words, options, &interface).unwrap().clone();
+        let moved = ShaderInterface { inline_data: Some(crate::InlineData { host_address: 0x2_8000_0000, ..data }), ..interface };
+        let second = cache.get_or_compile_with_interface(&compiler, &words, options, &moved).unwrap().clone();
+        assert_ne!(first.code, second.code, "an alias address is part of the executable program");
+        assert_eq!(cache.get_or_compile_with_interface(&compiler, &words, options, &interface).unwrap(), &first);
+        assert_eq!(cache.stats(), CacheStats { entries: 2, hits: 1, misses: 2 });
     }
 
     #[test]

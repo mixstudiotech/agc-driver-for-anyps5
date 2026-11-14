@@ -1,11 +1,7 @@
 //! Texel formats: gfx10 image/buffer formats, color target formats and depth formats.
 //!
-//! Values cross this module as RGBA `[u32; 4]`: f32 bits for normalized, scaled, sRGB and float
-//! classes; raw two's-complement integers for UINT/SINT classes. Components a format does not
-//! store decode as 0, except alpha, which decodes as 1 (1.0, or integer 1 for integer formats).
-
-#[path = "formats_bc.rs"]
-mod bc;
+//! Clear colors are packed from RGBA `[u32; 4]`: f32 bits for normalized, scaled, sRGB and
+//! float classes, and raw two's-complement integers for UINT/SINT classes.
 
 use crate::{Error, Result};
 
@@ -57,8 +53,6 @@ pub struct TexelFormat {
     /// Float to fixed-point conversions truncate instead of rounding (CB_COLORn_INFO.ROUND_MODE).
     truncate: bool,
 }
-
-const ONE: u32 = 0x3f80_0000;
 
 impl TexelFormat {
     /// gfx10 DCC's extra component follows CB COMP_SWAP; packed RGB has no extra component.
@@ -268,20 +262,6 @@ impl TexelFormat {
         matches!(self.layout, Layout::Block(_))
     }
 
-    pub fn is_integer(&self) -> bool {
-        matches!(self.number_type, NumberType::Uint | NumberType::Sint)
-    }
-
-    fn element<'a>(&self, element: &'a [u8]) -> Result<&'a [u8]> {
-        element.get(..self.bytes as usize).ok_or_else(|| {
-            Error::invalid(format!(
-                "{}-byte element is shorter than the format's {} bytes",
-                element.len(),
-                self.bytes
-            ))
-        })
-    }
-
     fn components(&self) -> impl Iterator<Item = (usize, u32, u32)> + '_ {
         let mut shift = 0;
         self.bits
@@ -293,106 +273,6 @@ impl TexelFormat {
                 shift += bits;
                 (usize::from(self.swap[memory]), bits, shift - bits)
             })
-    }
-
-    /// Decodes texel (x, y) of `element` (x = y = 0 unless block-compressed) to RGBA.
-    pub fn decode(&self, element: &[u8], x: u32, y: u32) -> Result<[u32; 4]> {
-        let element = self.element(element)?;
-        let one = if self.is_integer() { 1 } else { ONE };
-        match self.layout {
-            Layout::Packed | Layout::FloatClamp => {
-                let word = little_endian(element);
-                let mut rgba = [0, 0, 0, one];
-                for (channel, bits, shift) in self.components() {
-                    let raw = (word >> shift) as u32 & mask(bits);
-                    rgba[channel] = self.decode_component(raw, bits, channel);
-                }
-                if self.layout == Layout::FloatClamp {
-                    rgba[0] = clamp_unit(f32::from_bits(rgba[0])).to_bits();
-                }
-                Ok(rgba)
-            }
-            Layout::SharedExponent => {
-                let [r, g, b] = rgb9e5_to_f32(little_endian(element) as u32);
-                Ok([r.to_bits(), g.to_bits(), b.to_bits(), ONE])
-            }
-            Layout::Block(block) => self.decode_block(block, element, x, y),
-        }
-    }
-
-    fn decode_block(&self, block: Block, data: &[u8], x: u32, y: u32) -> Result<[u32; 4]> {
-        if x >= 4 || y >= 4 {
-            return Err(Error::invalid(format!(
-                "texel ({x}, {y}) is outside a 4x4 block"
-            )));
-        }
-        let texel = (y * 4 + x) as usize;
-        let snorm = self.number_type == NumberType::Snorm;
-        let unorm8 = |rgba: [u8; 4]| rgba.map(|c| f32::from(c) / 255.0);
-        let rgba = match block {
-            Block::Bc1 => unorm8(bc::color(&array(data), texel, true)),
-            Block::Bc2 => {
-                let mut rgba = unorm8(bc::color(&array(&data[8..]), texel, false));
-                rgba[3] = f32::from(bc::bc2_alpha(&array(data), texel)) / 15.0;
-                rgba
-            }
-            Block::Bc3 => {
-                let mut rgba = unorm8(bc::color(&array(&data[8..]), texel, false));
-                rgba[3] = bc::bc4(&array(data), texel, false);
-                rgba
-            }
-            Block::Bc4 => [bc::bc4(&array(data), texel, snorm), 0.0, 0.0, 1.0],
-            Block::Bc5 => [
-                bc::bc4(&array(data), texel, snorm),
-                bc::bc4(&array(&data[8..]), texel, snorm),
-                0.0,
-                1.0,
-            ],
-            Block::Bc6h { signed } => {
-                let [r, g, b] = bc::bc6h(&array(data), texel, signed);
-                [
-                    f16_to_f32(r.into()),
-                    f16_to_f32(g.into()),
-                    f16_to_f32(b.into()),
-                    1.0,
-                ]
-            }
-            Block::Bc7 => unorm8(bc::bc7(&array(data), texel)),
-        };
-        let srgb = self.number_type == NumberType::Srgb;
-        Ok(std::array::from_fn(|channel| {
-            if srgb && channel < 3 {
-                srgb_to_linear(rgba[channel]).to_bits()
-            } else {
-                rgba[channel].to_bits()
-            }
-        }))
-    }
-
-    fn decode_component(&self, raw: u32, bits: u32, channel: usize) -> u32 {
-        match self.number_type {
-            NumberType::Unorm => unorm_to_f32(raw, bits).to_bits(),
-            NumberType::Snorm => snorm_to_f32(raw, bits).to_bits(),
-            NumberType::Uscaled => (raw as f32).to_bits(),
-            NumberType::Sscaled => (sign_extend(raw, bits) as f32).to_bits(),
-            NumberType::Uint => raw,
-            NumberType::Sint => sign_extend(raw, bits) as u32,
-            NumberType::Srgb => {
-                let value = unorm_to_f32(raw, bits);
-                if channel < 3 {
-                    srgb_to_linear(value).to_bits()
-                } else {
-                    value.to_bits()
-                }
-            }
-            NumberType::Float => match bits {
-                32 => raw,
-                16 => f16_to_f32(raw).to_bits(),
-                10 | 11 => small_float_to_f32(raw, bits - 5).to_bits(),
-                // The 8-bit stencil of X24_8_32_FLOAT reads as UNORM.
-                _ => unorm_to_f32(raw, bits).to_bits(),
-            },
-        }
     }
 
     /// Encodes RGBA into one element with the format's clamping and rounding.
@@ -464,24 +344,8 @@ fn comp_swap(count: usize, swap: u32) -> [u8; 4] {
     TABLE[count - 1][swap as usize]
 }
 
-fn array<const N: usize>(data: &[u8]) -> [u8; N] {
-    let mut out = [0; N];
-    out.copy_from_slice(&data[..N]);
-    out
-}
-
-fn little_endian(element: &[u8]) -> u128 {
-    let mut bytes = [0; 16];
-    bytes[..element.len()].copy_from_slice(element);
-    u128::from_le_bytes(bytes)
-}
-
 fn mask(bits: u32) -> u32 {
     u32::MAX.checked_shr(32 - bits).unwrap_or(0)
-}
-
-fn sign_extend(raw: u32, bits: u32) -> i32 {
-    ((raw << (32 - bits)) as i32) >> (32 - bits)
 }
 
 /// 2^exponent for exponents in the normal f32 range.
@@ -494,24 +358,6 @@ fn clamp_unit(value: f32) -> f32 {
         0.0
     } else {
         value.clamp(0.0, 1.0)
-    }
-}
-
-fn unorm_to_f32(raw: u32, bits: u32) -> f32 {
-    if bits <= 24 {
-        raw as f32 / mask(bits) as f32
-    } else {
-        (f64::from(raw) / f64::from(mask(bits))) as f32
-    }
-}
-
-/// SNORM to float; both the most negative code and the one above it read as -1.0.
-fn snorm_to_f32(raw: u32, bits: u32) -> f32 {
-    let value = sign_extend(raw, bits);
-    if value == 0 {
-        0.0
-    } else {
-        (value as f32 / mask(bits - 1).max(1) as f32).max(-1.0)
     }
 }
 
@@ -547,16 +393,6 @@ fn to_scaled(value: f32, min: f64, max: f64, truncate: bool) -> f64 {
     round(value, truncate)
 }
 
-fn srgb_to_linear(value: f32) -> f32 {
-    let value = f64::from(value);
-    let linear = if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    };
-    linear as f32
-}
-
 fn linear_to_srgb(value: f32) -> f32 {
     let value = f64::from(value);
     let srgb = if value <= 0.003_130_8 {
@@ -565,28 +401,6 @@ fn linear_to_srgb(value: f32) -> f32 {
         1.055 * value.powf(1.0 / 2.4) - 0.055
     };
     srgb as f32
-}
-
-/// Unsigned float with a 5-bit exponent (bias 15) and `mantissa` bits (f16 magnitudes, and the
-/// 11- and 10-bit floats of packed float formats) to f32.
-fn small_float_to_f32(raw: u32, mantissa: u32) -> f32 {
-    let exponent = raw >> mantissa;
-    let fraction = raw & mask(mantissa);
-    let bits = match exponent {
-        0 => return fraction as f32 * pow2(-14 - mantissa as i32),
-        31 => 0x7f80_0000 | (fraction << (23 - mantissa)),
-        _ => ((exponent + 112) << 23) | (fraction << (23 - mantissa)),
-    };
-    f32::from_bits(bits)
-}
-
-fn f16_to_f32(half: u32) -> f32 {
-    let magnitude = small_float_to_f32(half & 0x7fff, 10);
-    if half & 0x8000 != 0 {
-        -magnitude
-    } else {
-        magnitude
-    }
 }
 
 /// Rounds the finite magnitude `bits` of an f32 to nearest even into a float with a 5-bit exponent
@@ -635,11 +449,6 @@ fn f32_to_small_float(value: f32, mantissa: u32) -> u32 {
     } else {
         round_to_small_float(value.to_bits(), mantissa).min(infinity - 1)
     }
-}
-
-fn rgb9e5_to_f32(word: u32) -> [f32; 3] {
-    let scale = pow2((word >> 27) as i32 - 24);
-    [0, 9, 18].map(|shift| ((word >> shift) & 0x1ff) as f32 * scale)
 }
 
 /// Shared-exponent encoding of EXT_texture_shared_exponent (N = 9, B = 15).

@@ -4,13 +4,13 @@ mod guest;
 mod interop;
 mod private;
 mod sparse;
-pub use self::sparse::SparseTiles;
 
 pub use self::diagnostics::{DeviceState, ExecutionState, PageFault};
 pub use self::guest::{GuestWindow, GUEST_PAGE_BYTES, IMPORT_WINDOW_BYTES};
 pub use self::interop::{OpenedFence, QueueFence, SharedFence, SharedResourceData};
 pub use self::private::SharedRecords;
 pub use super::MemoryKind;
+pub use crate::residency::ImportCache;
 
 use self::{
     fence::{KmtFenceWait, MonitoredFence},
@@ -30,8 +30,8 @@ use std::{
     ops::Range,
     ptr,
     rc::{Rc, Weak},
-    sync::atomic::{fence, Ordering},
-    time::Duration,
+    sync::{Arc, atomic::{fence, Ordering}},
+    time::{Duration, Instant},
 };
 use windows_sys::{Wdk::Graphics::Direct3D::*, Win32::Foundation::LUID};
 
@@ -41,6 +41,9 @@ const D3DDDIGPUVA_RESERVE_ZERO: i32 = 1;
 
 // Public flags: Windows SDK d3dukmdt.h / d3dkmthk.h.
 const CONTEXT_HW_QUEUE_SUPPORTED: u32 = 0x10;
+/// D3DDDI_CREATEHWQUEUEFLAGS.DisableGpuTimeout: the OS does not treat the queue's work as hung
+/// for running past the GPU timeout (TdrDelay, 2 s by default).
+const HW_QUEUE_DISABLE_GPU_TIMEOUT: u32 = 0x01;
 const CREATE_ALLOCATION_RESOURCE: u32 = 0x01;
 const CREATE_ALLOCATION_NON_SECURE: u32 = 0x04;
 const GPU_VA_ALLOW_WRITE: u64 = 0x01;
@@ -65,12 +68,16 @@ const CHAIN_OVERHEAD_DWORDS: usize = host_pm4::IB_ALIGNMENT_DWORDS - 1 + 4;
 const RESERVATION_ALIGNMENT: u64 = 64 * 1024;
 /// Pinned host imports are split into allocations of at most 128 MiB, as AMD's UMD does.
 const HOST_IMPORT_MAX_BYTES: usize = 128 << 20;
+/// D3DDDICB_DESTROYALLOCATION2FLAGS (d3dukmdt.h): AssumeNotInUse, SynchronousDestroy.
+const DESTROY_ASSUME_NOT_IN_USE: u32 = 0x01;
+const DESTROY_SYNCHRONOUS: u32 = 0x02;
+/// A release that took this long in the kernel is reported, the first few times (B118).
+const SLOW_RELEASE: Duration = Duration::from_millis(20);
+const SLOW_RELEASE_REPORTS: u32 = 32;
 const VERSION_COMPONENT_BITS: u32 = u16::BITS;
 const VERSION_COMPONENT_MASK: u64 = u16::MAX as u64;
 const VERSION_MAJOR_SHIFT: u32 = VERSION_COMPONENT_BITS * 3;
 const VERSION_MINOR_SHIFT: u32 = VERSION_COMPONENT_BITS * 2;
-const ABI_FIXTURE_GPU_ADDRESS: u64 = 0x1234_5678_9000;
-const ABI_FIXTURE_IB_BYTES: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct AdapterIdentity {
@@ -184,13 +191,12 @@ impl AdapterInventory {
     }
 }
 
-/// Which hardware queue a submission runs on.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum QueueKind {
-    Graphics,
-    Compute,
-    ComputeQueue(u8),
-}
+pub use super::{QueueKind, SubmitLayout};
+use super::MAX_GUEST_COMPUTE_QUEUE;
+/// Queues [`QueueUses`] keeps a last use for: graphics, the guest compute queues, the keeper and the
+/// driver's.
+const QUEUE_SLOTS: usize = 4 + MAX_GUEST_COMPUTE_QUEUE as usize;
+const _: () = assert!(QUEUE_SLOTS <= u64::BITS as usize);
 
 impl QueueKind {
     fn index(self) -> usize {
@@ -198,22 +204,10 @@ impl QueueKind {
             QueueKind::Graphics => 0,
             QueueKind::Compute => 1,
             QueueKind::ComputeQueue(index) => 1 + usize::from(index),
+            QueueKind::Keeper => QUEUE_SLOTS - 2,
+            QueueKind::Driver => QUEUE_SLOTS - 1,
         }
     }
-}
-
-/// How a host stream is laid out in IBs (FINAL-REPORT §6, Milestone 1: one IB first, then a
-/// multi-entry submission with a 0xC-flagged state block, then chained IBs).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubmitLayout {
-    /// One IB.
-    Single,
-    /// Two submission entries: the first `dwords` of the stream (the state block), flagged 0xC
-    /// as a preamble, then the rest as the main IB.
-    Preamble { dwords: usize },
-    /// IBs of at most `max_dwords` each, linked by INDIRECT_BUFFER CHAIN packets; only the
-    /// first is listed in the submission.
-    Chained { max_dwords: usize },
 }
 
 /// One IB of a planned submission: the stream dwords it carries and its entry flags.
@@ -231,23 +225,6 @@ fn plan_segments(words: &[u32], layout: SubmitLayout) -> Result<Vec<Segment>> {
     };
     match layout {
         SubmitLayout::Single => Ok(vec![main(0..words.len())]),
-        SubmitLayout::Preamble { dwords } => {
-            if dwords == 0
-                || dwords >= words.len()
-                || !host_pm4::split_points(words)?.contains(&dwords)
-            {
-                return Err(Error::invalid(format!(
-                    "a preamble split at dword {dwords} is not a packet boundary inside the stream and outside every COND_EXEC range"
-                )));
-            }
-            Ok(vec![
-                Segment {
-                    words: 0..dwords,
-                    flags: IbEntry::PREAMBLE,
-                },
-                main(dwords..words.len()),
-            ])
-        }
         SubmitLayout::Chained { max_dwords } => {
             if max_dwords <= CHAIN_OVERHEAD_DWORDS || max_dwords > host_pm4::MAX_IB_DWORDS {
                 return Err(Error::invalid(format!(
@@ -323,6 +300,30 @@ pub struct QueueTimings {
     pub mark_nanos: u128,
     pub retire_nanos: u128,
     pub paging_nanos: u128,
+    /// The longest time between two looks at the warm queues ([`Device::feed_warm`]), and the
+    /// empty batches they got (B106).
+    pub warm_gap_nanos: u128,
+    pub warm_batches: u64,
+    /// Parks the keeper queued (D135).
+    pub parks: u64,
+    /// Allocations released, and the longest time the kernel calls of one took (B118).
+    pub releases: u64,
+    pub release_max_nanos: u128,
+}
+
+/// How long the kernel calls that released an allocation took (B118): one that waits for the
+/// device's submitted work holds the thread that released the allocation for as long.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReleaseTiming {
+    pub unlock: Duration,
+    pub free_va: Duration,
+    pub destroy: Duration,
+}
+
+impl ReleaseTiming {
+    pub fn total(&self) -> Duration {
+        self.unlock + self.free_va + self.destroy
+    }
 }
 
 struct Session {
@@ -332,13 +333,25 @@ struct Session {
     paging: u32,
     paging_fence: MonitoredFence,
     fence_timeout: Duration,
-    virtual_address_bits: u32,
     va_end: u64,
     nodes: Vec<NodeInfo>,
     poisoned: Cell<bool>,
-    fault: RefCell<Option<DeviceState>>,
     live_allocations: Cell<usize>,
     queue_timings: RefCell<QueueTimings>,
+    /// Kept through KMT device destruction, or leaked with a quarantined device whose pending
+    /// asynchronous notifications may still signal it.
+    completion_event: RefCell<Option<Arc<dyn Send + Sync>>>,
+    /// The word the keeper's parks wait for, CPU-mapped, and the newest park's ticket (D135).
+    park: Cell<Option<(std::ptr::NonNull<u32>, u32)>>,
+    /// The paging fence value every hardware queue waits for, on the GPU, before its next batch
+    /// ([`Device::defer_paging`]): mappings made since are in effect for that batch, and no CPU
+    /// thread waited for them, as PAL's queues wait for their mapping fence (D153).
+    paging_horizon: Cell<u64>,
+    /// What releasing the last allocation cost, and how many slow releases were reported (B118).
+    last_release: Cell<ReleaseTiming>,
+    slow_releases: Cell<u32>,
+    /// Whether DestroyAllocation2 is told the allocation is not in use (B118, D154).
+    destroy_assumes_idle: Cell<bool>,
 }
 
 impl Drop for Session {
@@ -346,6 +359,7 @@ impl Drop for Session {
         if self.poisoned.get() {
             eprintln!("WDDM_FAULT_QUARANTINE: handles and allocations retained until process exit");
             self.adapter.0 = 0;
+            std::mem::forget(self.completion_event.get_mut().take());
             return;
         }
         unsafe {
@@ -375,6 +389,45 @@ impl Session {
         }
     }
 
+    /// Ends the keeper's parks (D135): the kernel waits for the device's submitted work when memory
+    /// is freed, and a park would hold that for its whole time limit. The keeper parks again at its
+    /// next look ([`Device::feed_warm`]).
+    fn end_parks(&self) {
+        if let Some((word, ticket)) = self.park.get() {
+            // SAFETY: the word stays mapped while `park` names it (the keeper clears it first).
+            unsafe { std::sync::atomic::AtomicU32::from_ptr(word.as_ptr()) }.store(ticket, Ordering::SeqCst);
+        }
+    }
+
+    /// The flags DestroyAllocation2 gets: with `destroy_assumes_idle`, the allocation is not in use
+    /// and a resource goes at once, as PAL's `DestroyAllocationRequest` asks.
+    fn destroy_flags(&self, resource: bool) -> u32 {
+        if !self.destroy_assumes_idle.get() {
+            return 0;
+        }
+        DESTROY_ASSUME_NOT_IN_USE | if resource { DESTROY_SYNCHRONOUS } else { 0 }
+    }
+
+    /// Records what releasing an allocation of `bytes` cost in the kernel, and reports a slow one.
+    fn released(&self, bytes: usize, timing: ReleaseTiming) {
+        self.last_release.set(timing);
+        let total = timing.total();
+        {
+            let mut timings = self.queue_timings.borrow_mut();
+            timings.releases += 1;
+            timings.release_max_nanos = timings.release_max_nanos.max(total.as_nanos());
+        }
+        if total >= SLOW_RELEASE && self.slow_releases.get() < SLOW_RELEASE_REPORTS {
+            self.slow_releases.set(self.slow_releases.get() + 1);
+            crate::diag!(
+                "[wddm] releasing an allocation of {bytes} bytes took {total:?} in the kernel: Unlock2 {:?}, FreeGpuVirtualAddress {:?}, DestroyAllocation2 {:?}",
+                timing.unlock,
+                timing.free_va,
+                timing.destroy
+            );
+        }
+    }
+
     /// Quarantines the device: nothing the GPU may still use is released, every later operation
     /// fails, and the KMD's view of the device is recorded once.
     fn poison(&self, reason: &str) {
@@ -382,8 +435,7 @@ impl Session {
             return;
         }
         let state = DeviceState::query(self.device);
-        eprintln!("WDDM_DEVICE_STATE reason=\"{reason}\" {state}");
-        *self.fault.borrow_mut() = Some(state);
+        crate::diag_flushed!("WDDM_DEVICE_STATE reason=\"{reason}\" {state}");
     }
 
     /// Waits for a fence value. Unless completion is confirmed the device is poisoned.
@@ -487,21 +539,9 @@ impl VaReservation {
     }
 }
 
-/// Where an allocation is mapped.
-#[derive(Clone, Copy)]
-enum Placement<'a> {
-    /// Anywhere in the runtime window, below the KMD's va_end.
-    RuntimeWindow,
-    /// At `address`, inside `reservation`.
-    Fixed {
-        address: u64,
-        reservation: &'a VaReservation,
-    },
-}
-
 /// The last submission on each queue (by [`QueueKind::index`]) that used something.
 struct QueueUses {
-    last: [Cell<Option<(MonitoredFence, u64)>>; 58],
+    last: [Cell<Option<(MonitoredFence, u64)>>; QUEUE_SLOTS],
     /// The queues with an entry in `last`, one bit each.
     active: Cell<u64>,
 }
@@ -539,6 +579,18 @@ impl QueueUses {
             }
         }
         Ok(())
+    }
+
+    fn idle(&self) -> bool {
+        let mut active = self.active.get();
+        while active != 0 {
+            let index = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if self.last[index].get().is_some_and(|(fence, serial)| fence.current().is_none_or(|done| done < serial)) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -590,9 +642,11 @@ struct Allocation {
     cpu: *mut u8,
     /// Whether `cpu` is a Lock2 mapping. A host import's CPU view is the caller's own memory.
     locked: bool,
-    kind: MemoryKind,
-    /// Whether the GPU mapping carries the Execute protection; normally `kind.is_executable()`.
+    /// Whether the GPU mapping carries the Execute protection.
     execute: bool,
+    /// What the buffer is for, which chose its cache policy.
+    #[cfg(feature = "capture")]
+    kind: MemoryKind,
     uses: QueueUses,
     /// The target sets this allocation is in; a set's uses are this allocation's uses too.
     sets: RefCell<Vec<Weak<TargetSet>>>,
@@ -609,8 +663,9 @@ impl Allocation {
             size: 0,
             cpu: ptr::null_mut(),
             locked: false,
-            kind,
             execute: kind.is_executable(),
+            #[cfg(feature = "capture")]
+            kind,
             uses: QueueUses::new(),
             sets: RefCell::new(Vec::new()),
             reservation: None,
@@ -624,6 +679,10 @@ impl Allocation {
             set.uses.wait(&self.session)?;
         }
         Ok(())
+    }
+
+    fn idle(&self) -> bool {
+        self.uses.idle() && self.sets.borrow().iter().filter_map(Weak::upgrade).all(|set| set.uses.idle())
     }
 
     /// Adds `set` to the sets this allocation is in, forgetting those already gone: a set outlives
@@ -694,13 +753,17 @@ impl Drop for Allocation {
         if self.session.poisoned.get() {
             return;
         }
+        self.session.end_parks();
         let release = self.release();
+        let mut timing = ReleaseTiming::default();
         unsafe {
             if release.unlock {
+                let started = Instant::now();
                 let result = D3DKMTUnlock2(&D3DKMT_UNLOCK2 {
                     hDevice: self.session.device,
                     hAllocation: self.handle,
                 });
+                timing.unlock = started.elapsed();
                 if result < 0 {
                     self.session
                         .poison(&format!("cleanup Unlock2 NTSTATUS=0x{:08x}", result as u32));
@@ -708,11 +771,13 @@ impl Drop for Allocation {
                 }
             }
             if release.free_va {
+                let started = Instant::now();
                 let result = D3DKMTFreeGpuVirtualAddress(&D3DKMT_FREEGPUVIRTUALADDRESS {
                     hAdapter: self.session.adapter.0,
                     BaseAddress: self.address,
                     Size: self.size as u64,
                 });
+                timing.free_va = started.elapsed();
                 if result < 0 {
                     self.session.poison(&format!(
                         "cleanup FreeGpuVirtualAddress NTSTATUS=0x{:08x}",
@@ -722,6 +787,7 @@ impl Drop for Allocation {
                 }
             }
             if release.destroy {
+                let started = Instant::now();
                 let result = D3DKMTDestroyAllocation2(&D3DKMT_DESTROYALLOCATION2 {
                     hDevice: self.session.device,
                     hResource: self.resource,
@@ -731,20 +797,26 @@ impl Drop for Allocation {
                         ptr::null()
                     },
                     AllocationCount: u32::from(self.resource == 0),
-                    ..Default::default()
+                    Flags: D3DDDICB_DESTROYALLOCATION2FLAGS {
+                        Anonymous: D3DDDICB_DESTROYALLOCATION2FLAGS_0 {
+                            Value: self.session.destroy_flags(self.resource != 0),
+                        },
+                    },
                 });
+                timing.destroy = started.elapsed();
                 if result < 0 {
                     self.session.poison(&format!(
                         "cleanup DestroyAllocation2 NTSTATUS=0x{:08x}",
                         result as u32
                     ));
-                } else {
-                    self.session
-                        .live_allocations
-                        .set(self.session.live_allocations.get() - 1);
+                    return;
                 }
+                self.session
+                    .live_allocations
+                    .set(self.session.live_allocations.get() - 1);
             }
         }
+        self.session.released(self.size, timing);
     }
 }
 
@@ -762,11 +834,10 @@ impl Buffer {
     pub fn size(&self) -> usize {
         self.allocation.size
     }
+    /// What the buffer was allocated for (a host import is [`MemoryKind::Data`]).
+    #[cfg(feature = "capture")]
     pub fn kind(&self) -> MemoryKind {
         self.allocation.kind
-    }
-    pub fn is_executable(&self) -> bool {
-        self.allocation.kind.is_executable()
     }
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
         self.allocation.write(offset, bytes)
@@ -779,17 +850,15 @@ impl Buffer {
     }
     /// The persistent CPU mapping and its size, for writers on other threads that own a part
     /// of the buffer no submission has reached yet.
-    pub(crate) fn mapping(&self) -> Option<(*mut u8, usize)> {
+    pub fn mapping(&self) -> Option<(*mut u8, usize)> {
         (!self.allocation.cpu.is_null()).then(|| (self.allocation.cpu, self.allocation.size))
     }
 }
 
-/// The attribute ring of the gfx11 NGG pipeline: `bytes` at the 2 MiB-aligned `address` inside
-/// `buffer`.
+/// The gfx11 NGG attribute ring at the 2 MiB-aligned `address` inside `buffer`.
 pub struct AttributeRing {
     pub buffer: Buffer,
     pub address: u64,
-    pub bytes: u64,
 }
 
 /// What a submission keeps allocated until it retires, besides its IBs.
@@ -797,14 +866,17 @@ enum Held {
     /// Buffers only this submission lists.
     Listed(Vec<Rc<Allocation>>),
     /// A set many submissions share.
-    Shared(Rc<TargetSet>),
+    Shared { set: Rc<TargetSet>, extra: Vec<Rc<Allocation>> },
 }
 
 impl Held {
     fn mark(&self, queue: QueueKind, fence: MonitoredFence, serial: u64) {
         match self {
             Self::Listed(allocations) => allocations.iter().for_each(|allocation| allocation.uses.mark(queue, fence, serial)),
-            Self::Shared(set) => set.uses.mark(queue, fence, serial),
+            Self::Shared { set, extra } => {
+                set.uses.mark(queue, fence, serial);
+                extra.iter().for_each(|allocation| allocation.uses.mark(queue, fence, serial));
+            }
         }
     }
 
@@ -815,9 +887,10 @@ impl Held {
                 allocations.iter().for_each(|allocation| allocation.uses.retire(queue, completed));
                 allocations.len() as u64
             }
-            Self::Shared(set) => {
+            Self::Shared { set, extra } => {
                 set.uses.retire(queue, completed);
-                1
+                extra.iter().for_each(|allocation| allocation.uses.retire(queue, completed));
+                1 + extra.len() as u64
             }
         }
     }
@@ -835,17 +908,17 @@ fn allocate_raw(
     session: &Rc<Session>,
     requested: usize,
     kind: MemoryKind,
-    placement: Placement,
 ) -> Result<Allocation> {
-    allocate_mapped(session, requested, kind, kind.is_executable(), placement)
+    allocate_raw_at(session, requested, kind, 0)
 }
 
-fn allocate_mapped(
+/// [`allocate_raw`] at the GPU address `base`, which must be free (anywhere in the runtime window
+/// when it is 0).
+fn allocate_raw_at(
     session: &Rc<Session>,
     requested: usize,
     kind: MemoryKind,
-    execute: bool,
-    placement: Placement,
+    base: u64,
 ) -> Result<Allocation> {
     session.healthy()?;
     if requested == 0 || requested > u32::MAX as usize - (AmdPrivateAbi::BUFFER_ALIGNMENT - 1) {
@@ -858,24 +931,24 @@ fn allocate_mapped(
     } else {
         CachePolicy::GL2_CACHED
     };
-    let (base_address, reservation, (private_data, mut records)) = match placement {
-        Placement::RuntimeWindow => (0, None, AmdPrivateAbi.allocation_with(size as u32, policy)),
-        Placement::Fixed {
-            address,
-            reservation,
-        } => {
-            check_fixed(session, reservation, address, size, RESERVATION_ALIGNMENT)?;
-            (
-                address,
-                Some(reservation.inner.clone()),
-                AmdPrivateAbi.allocation_at(size as u32, policy, address),
-            )
-        }
-    };
+    let (private_data, records) = AmdPrivateAbi.allocation_with(size as u32, policy);
+    allocate_records_at(session, size, kind, base, &private_data, records)
+}
+
+/// Creates the allocation of `size` bytes that `private_data` and `records` describe, maps it at
+/// `base` (anywhere in the runtime window when it is 0), makes it resident (MustSucceed) and
+/// CPU-maps it.
+fn allocate_records_at(
+    session: &Rc<Session>,
+    size: usize,
+    kind: MemoryKind,
+    base: u64,
+    private_data: &[u8],
+    mut records: impl AsMut<[u8]>,
+) -> Result<Allocation> {
+    let records = records.as_mut();
     let mut a = Allocation::new(session, kind);
     a.size = size;
-    a.execute = execute;
-    a.reservation = reservation;
     let mut info = D3DDDI_ALLOCATIONINFO2 {
         pPrivateDriverData: records.as_mut_ptr().cast(),
         PrivateDriverDataSize: records.len() as u32,
@@ -883,8 +956,8 @@ fn allocate_mapped(
         ..Default::default()
     };
     info.Anonymous2.Priority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
-    create_allocation(session, &mut a, &private_data, &mut info)?;
-    map_and_make_resident(session, &mut a, base_address)?;
+    create_allocation(session, &mut a, private_data, &mut info)?;
+    map_and_make_resident(session, &mut a, base)?;
     let mut lock = D3DKMT_LOCK2 {
         hDevice: session.device,
         hAllocation: a.handle,
@@ -1016,8 +1089,77 @@ fn map_and_queue_resident(
     Ok(resident.PagingFenceValue.max(map.PagingFenceValue))
 }
 
+/// The IB memory of a hardware queue, allocated with the queue (PLAN.html §9.1, D89): a
+/// submission's IBs are written into a free region of it, so submitting allocates nothing. An
+/// allocation queues a paging operation, and the GPU cannot run it while a graphics batch waits in
+/// its IB (graphics IBs are not preemptible in the middle, D60); when that batch waits for work the
+/// stalled submission carries, neither ever ends. Regions are taken in submission order and given
+/// back when their submission retires.
+struct IbRing {
+    memory: Allocation,
+    /// Regions of the submissions in flight, oldest first: (serial, start, end) in bytes.
+    regions: VecDeque<(u64, usize, usize)>,
+}
+
+impl IbRing {
+    const BYTES: usize = 2 << 20;
+    /// Every IB takes whole 256-byte slots of the ring and starts on one (PLAN.html §9.1).
+    const ALIGNMENT: usize = host_pm4::IB_ADDRESS_ALIGNMENT as usize;
+
+    fn new(session: &Rc<Session>) -> Result<Self> {
+        let memory = allocate_raw(session, Self::BYTES, MemoryKind::Commands)?;
+        Ok(Self { memory, regions: VecDeque::new() })
+    }
+
+    /// The start of a free region of `bytes`, or `None` while the submissions in flight hold too
+    /// much of the ring.
+    fn reserve(&self, bytes: usize) -> Option<usize> {
+        let bytes = bytes.next_multiple_of(Self::ALIGNMENT);
+        let (Some(&(_, oldest, _)), Some(&(_, _, newest))) = (self.regions.front(), self.regions.back()) else {
+            return (bytes <= Self::BYTES).then_some(0);
+        };
+        // Regions are never empty and a wrap leaves a gap before `oldest`, so the two never meet.
+        if newest > oldest {
+            // [oldest, newest) is in use: room after it, else from the start up to `oldest`.
+            if Self::BYTES - newest >= bytes {
+                Some(newest)
+            } else {
+                (oldest > bytes).then_some(0)
+            }
+        } else {
+            // Wrapped: in use [oldest, end) and [0, newest).
+            (oldest - newest > bytes).then_some(newest)
+        }
+    }
+
+    /// The region [`start`, `end`) carries the IBs of submission `serial`.
+    fn commit(&mut self, serial: u64, start: usize, end: usize) {
+        self.regions.push_back((serial, start, end.next_multiple_of(Self::ALIGNMENT)));
+    }
+
+    fn retire(&mut self, completed: u64) {
+        while self.regions.front().is_some_and(|&(serial, ..)| serial <= completed) {
+            self.regions.pop_front();
+        }
+    }
+
+    fn address(&self, offset: usize) -> u64 {
+        self.memory.address + offset as u64
+    }
+
+    /// Writes `words` at `offset`, in a region no submission in flight uses.
+    fn write(&self, offset: usize, words: &[u32]) {
+        debug_assert!(offset + words.len() * host_pm4::DWORD_BYTES <= Self::BYTES);
+        let cpu = self.memory.cpu.cast::<u32>();
+        for (index, &word) in words.iter().enumerate() {
+            // SAFETY: inside the mapping, in a region `reserve` handed out and the GPU does not read.
+            unsafe { cpu.add(offset / host_pm4::DWORD_BYTES + index).write_volatile(word) };
+        }
+    }
+}
+
 /// One hardware queue: its context and KMD queue, the queue's progress fence, the submissions in
-/// flight on it and the IBs they draw from.
+/// flight on it and the IB memory they use.
 struct HwQueue {
     session: Rc<Session>,
     kind: QueueKind,
@@ -1028,8 +1170,13 @@ struct HwQueue {
     progress_fence_gpu_va: u64,
     submitted: u64,
     completed: u64,
+    /// The queue's IB memory; IBs that do not fit come from `free_ibs`.
+    ring: Option<IbRing>,
     free_ibs: Vec<Rc<Allocation>>,
     in_flight: VecDeque<InFlight>,
+    /// The paging fence value this queue has already been made to wait for on the GPU
+    /// ([`Session::paging_horizon`]).
+    paging_waited: u64,
 }
 
 impl Drop for HwQueue {
@@ -1071,18 +1218,55 @@ impl HwQueue {
             progress_fence_gpu_va: 0,
             submitted: 0,
             completed: 0,
+            ring: None,
             free_ibs: Vec::new(),
             in_flight: VecDeque::new(),
+            paging_waited: 0,
         }
     }
 
+    /// Makes this queue wait, on the GPU, for the paging work [`Device::defer_paging`] left to
+    /// the queues, before the batch about to go: one wait a queue for each change of the
+    /// horizon, none once the paging fence is past it (D153).
+    fn wait_for_paging(&mut self) -> Result<()> {
+        let horizon = self.session.paging_horizon.get();
+        if horizon <= self.paging_waited {
+            return Ok(());
+        }
+        if self.session.paging_fence.current().is_none_or(|done| done < horizon) {
+            let object = self.session.paging_fence.object;
+            let wait = D3DKMT_SUBMITWAITFORSYNCOBJECTSTOHWQUEUE {
+                hHwQueue: self.handle,
+                ObjectCount: 1,
+                ObjectHandleArray: &object,
+                FenceValueArray: &horizon,
+            };
+            if let Err(error) = Kmt::status(
+                unsafe { D3DKMTSubmitWaitForSyncObjectsToHwQueue(&wait) },
+                "SubmitWaitForSyncObjectsToHwQueue(paging fence)",
+            ) {
+                self.session.poison(&error.message);
+                return Err(error);
+            }
+        }
+        self.paging_waited = horizon;
+        Ok(())
+    }
+
     /// Creates the context (AMD private record v9 for graphics, lfrb's compute record for
-    /// compute) and the hardware queue on `node`.
+    /// compute) and the hardware queue on `node`, with DisableGpuTimeout on every queue: what
+    /// PAL does for a client with long-running submissions (`longRunningSubmissions` makes
+    /// `DisableGpuTimeoutForNode` true for every node; amdvlk's own default covers the compute and
+    /// SDMA nodes only). The console has no GPU timeout: queues wait in their IBs for labels other
+    /// queues write and batches run as long as their work takes. Under the OS timeout such a
+    /// wait or batch past 2 s was taken for a hang, the process's queues stopped and the GPU was
+    /// reset (TBDR: compute waits in tbdr-rust-20261117-c8881d, a 3.3 s graphics batch in
+    /// tbdr-rust-20261119-e819d9).
     fn create(session: &Rc<Session>, kind: QueueKind, node: u32) -> Result<Self> {
         let mut queue = Self::new(session, kind);
         let mut context_data = match kind {
             QueueKind::Graphics => AmdPrivateAbi.context(),
-            QueueKind::Compute | QueueKind::ComputeQueue(_) => AmdPrivateAbi.compute_context(),
+            QueueKind::Compute | QueueKind::ComputeQueue(_) | QueueKind::Driver | QueueKind::Keeper => AmdPrivateAbi.compute_context(),
         };
         let mut context = D3DKMT_CREATECONTEXTVIRTUAL {
             hDevice: session.device,
@@ -1106,6 +1290,7 @@ impl HwQueue {
             PrivateDriverDataSize: queue_data.len() as u32,
             ..Default::default()
         };
+        create.Flags.Anonymous.Value = HW_QUEUE_DISABLE_GPU_TIMEOUT;
         Kmt::status(
             unsafe { D3DKMTCreateHwQueue(&mut create) },
             "CreateHwQueue(AMD-v9)",
@@ -1120,6 +1305,7 @@ impl HwQueue {
                 .cast(),
         };
         queue.progress_fence_gpu_va = create.HwQueueProgressFenceGPUVirtualAddress;
+        queue.ring = Some(IbRing::new(session)?);
         Ok(queue)
     }
 
@@ -1160,6 +1346,9 @@ impl HwQueue {
             // Targets whose `Buffer` the caller already dropped are released here.
             drop(done.held);
         }
+        if let Some(ring) = &mut self.ring {
+            ring.retire(self.completed);
+        }
         let mut timings = self.session.queue_timings.borrow_mut();
         timings.retire_nanos += retire_started.elapsed().as_nanos();
         timings.retired_targets += retired;
@@ -1181,7 +1370,6 @@ impl HwQueue {
                 &self.session,
                 bytes,
                 MemoryKind::Commands,
-                Placement::RuntimeWindow,
             )?)),
         }
     }
@@ -1191,8 +1379,35 @@ impl HwQueue {
         let segments = plan_segments(words, layout)?;
         self.poll();
         if self.in_flight.len() >= MAX_IN_FLIGHT { return Err(Error::new(ErrorKind::System, "GPU queue is full; defer admission without blocking other queues")); }
-        let mut ibs = Vec::with_capacity(segments.len());
         let chained = matches!(layout, SubmitLayout::Chained { .. });
+        let listed = if chained { 1 } else { segments.len() };
+        // In the queue's IB memory when the stream fits (D89).
+        let sizes: Vec<usize> = segments
+            .iter()
+            .map(|segment| ((segment.words.len() + CHAIN_OVERHEAD_DWORDS) * host_pm4::DWORD_BYTES).next_multiple_of(IbRing::ALIGNMENT))
+            .collect();
+        let total = sizes.iter().sum();
+        if let Some(start) = self.ring.as_ref().and_then(|ring| ring.reserve(total)) {
+            let ring = self.ring.as_ref().expect("reserved above");
+            let starts: Vec<usize> = sizes.iter().scan(start, |at, size| Some(std::mem::replace(at, *at + size))).collect();
+            let addresses: Vec<u64> = starts.iter().map(|&at| ring.address(at)).collect();
+            let images = ib_images(words, &segments, &addresses, chained)?;
+            for (image, &at) in images.iter().zip(&starts) {
+                ring.write(at, image);
+            }
+            fence(Ordering::SeqCst);
+            let entries = segments
+                .iter()
+                .zip(&images)
+                .zip(&addresses)
+                .take(listed)
+                .map(|((segment, image), &address)| IbEntry { address, bytes: image.len() * host_pm4::DWORD_BYTES, flags: segment.flags })
+                .collect();
+            let serial = self.submit_ibs(entries, Vec::new(), held)?;
+            self.ring.as_mut().expect("reserved above").commit(serial, start, start + total);
+            return Ok(serial);
+        }
+        let mut ibs = Vec::with_capacity(segments.len());
         for segment in &segments {
             let dwords = segment.words.len() + CHAIN_OVERHEAD_DWORDS;
             ibs.push(self.take_ib(dwords * host_pm4::DWORD_BYTES)?);
@@ -1202,7 +1417,6 @@ impl HwQueue {
         for (ib, image) in ibs.iter().zip(&images) {
             ib.write_words(image)?;
         }
-        let listed = if chained { 1 } else { segments.len() };
         let entries: Vec<IbEntry> = segments
             .iter()
             .zip(&images)
@@ -1217,8 +1431,12 @@ impl HwQueue {
         self.submit_ibs(entries, ibs, held)
     }
 
-    /// Submits IBs already written, each a multiple of 8 dwords: `images` in order.
-    fn submit_images(&mut self, images: &[Vec<u32>], held: Held) -> Result<u64> {
+    /// Submits IBs already written, each a multiple of 8 dwords: `images` in order, after the
+    /// state-restore IB `preamble` unless it is empty, as PAL's universal queues give the KMD their
+    /// queue-context preamble (IB flags 0xC: preamble, not itself preemptible). Graphics images
+    /// are not preemptible in the middle either: mid-buffer preemption needs a context save
+    /// area in the IB records, and without one the queue did not resume.
+    fn submit_images(&mut self, preamble: &[u32], images: &[Vec<u32>], held: Held) -> Result<u64> {
         let polled = std::time::Instant::now();
         self.poll();
         self.session.queue_timings.borrow_mut().poll_nanos += polled.elapsed().as_nanos();
@@ -1226,8 +1444,37 @@ impl HwQueue {
             return Err(Error::new(ErrorKind::System, "GPU queue is full; defer admission without blocking other queues"));
         }
         let prepared = std::time::Instant::now();
-        let mut ibs = Vec::with_capacity(images.len());
-        let mut entries = Vec::with_capacity(images.len());
+        let mut ibs = Vec::with_capacity(images.len() + 1);
+        let mut entries = Vec::with_capacity(images.len() + 1);
+        // Graphics batches are not preemptible in the middle without a context save area.
+        let main = if self.kind == QueueKind::Graphics { IbEntry::MAIN_NO_PREEMPTION } else { IbEntry::MAIN };
+        // In the queue's IB memory when the batch fits (D89).
+        let preamble = if preamble.is_empty() { Vec::new() } else { host_pm4::pad(preamble)? };
+        // Each IB in its own slots: a stub's eight dwords take one.
+        let slots = |image: &Vec<u32>| (image.len() * host_pm4::DWORD_BYTES).next_multiple_of(IbRing::ALIGNMENT);
+        let total = std::iter::once(&preamble).chain(images).map(slots).sum::<usize>();
+        let fits = images.iter().all(|image| image.len() <= host_pm4::MAX_IB_DWORDS && image.len() % host_pm4::IB_ALIGNMENT_DWORDS == 0);
+        if let Some(start) = self.ring.as_ref().filter(|_| fits).and_then(|ring| ring.reserve(total)) {
+            let ring = self.ring.as_ref().expect("reserved above");
+            let mut at = start;
+            for (index, image) in std::iter::once(&preamble).filter(|image| !image.is_empty()).chain(images).enumerate() {
+                ring.write(at, image);
+                let flags = if index == 0 && !preamble.is_empty() { IbEntry::PREAMBLE } else { main };
+                entries.push(IbEntry { address: ring.address(at), bytes: image.len() * host_pm4::DWORD_BYTES, flags });
+                at += slots(image);
+            }
+            fence(Ordering::SeqCst);
+            self.session.queue_timings.borrow_mut().ib_nanos += prepared.elapsed().as_nanos();
+            let serial = self.submit_ibs(entries, ibs, held)?;
+            self.ring.as_mut().expect("reserved above").commit(serial, start, at);
+            return Ok(serial);
+        }
+        if !preamble.is_empty() {
+            let ib = self.take_ib(preamble.len() * host_pm4::DWORD_BYTES)?;
+            ib.write_words(&preamble)?;
+            entries.push(IbEntry { address: ib.address, bytes: preamble.len() * host_pm4::DWORD_BYTES, flags: IbEntry::PREAMBLE });
+            ibs.push(ib);
+        }
         for image in images {
             if image.len() > host_pm4::MAX_IB_DWORDS {
                 let segments = plan_segments(image, SubmitLayout::Chained { max_dwords: host_pm4::MAX_IB_DWORDS })?;
@@ -1236,13 +1483,13 @@ impl HwQueue {
                 let addresses: Vec<u64> = parts.iter().map(|ib| ib.address).collect();
                 let encoded = ib_images(image, &segments, &addresses, true)?;
                 for (ib, words) in parts.iter().zip(&encoded) { ib.write_words(words)?; }
-                entries.push(IbEntry { address: addresses[0], bytes: encoded[0].len() * host_pm4::DWORD_BYTES, flags: IbEntry::MAIN });
+                entries.push(IbEntry { address: addresses[0], bytes: encoded[0].len() * host_pm4::DWORD_BYTES, flags: main });
                 ibs.extend(parts);
                 continue;
             }
             let ib = self.take_ib(image.len() * host_pm4::DWORD_BYTES)?;
             ib.write_words(image)?;
-            entries.push(IbEntry { address: ib.address, bytes: image.len() * host_pm4::DWORD_BYTES, flags: IbEntry::MAIN });
+            entries.push(IbEntry { address: ib.address, bytes: image.len() * host_pm4::DWORD_BYTES, flags: main });
             ibs.push(ib);
         }
         self.session.queue_timings.borrow_mut().ib_nanos += prepared.elapsed().as_nanos();
@@ -1251,6 +1498,7 @@ impl HwQueue {
 
     /// Hands `entries` (the IBs in `ibs`) to the KMD.
     fn submit_ibs(&mut self, entries: Vec<IbEntry>, ibs: Vec<Rc<Allocation>>, held: Held) -> Result<u64> {
+        self.wait_for_paging()?;
         let encoded = std::time::Instant::now();
         let mut private_data = AmdPrivateAbi.submission_entries(&entries)?;
         let serial = self
@@ -1302,11 +1550,114 @@ pub struct Device {
     graphics: HwQueue,
     compute: Option<HwQueue>,
     compute_queues: std::collections::BTreeMap<u8, HwQueue>,
-    coherent_imports: bool,
+    /// [`QueueKind::Driver`], once [`Device::open_driver_queue`] created it.
+    driver: Option<HwQueue>,
     last_health_query: std::time::Instant,
     /// The newest paging fence value imports have queued and nothing has waited for yet.
     pending_paging: u64,
+    /// The hardware queues kept schedulable with empty batches ([`Device::feed_warm`]).
+    warm: Vec<WarmQueue>,
+    /// What an empty batch holds: nothing.
+    warm_targets: Option<Rc<TargetSet>>,
+    /// When the warm queues were last looked at.
+    last_feed: Option<std::time::Instant>,
+    /// The queue that keeps the compute engine active, once [`Device::keep_engine_active`] ran.
+    keeper: Option<Keeper>,
 }
+
+/// A hardware queue the device keeps schedulable (D90, D91).
+struct WarmQueue {
+    kind: QueueKind,
+    /// When work last went to the queue.
+    fed: std::time::Instant,
+    /// The serial of its empty batch while that batch runs.
+    pending: Option<u64>,
+}
+
+/// Idle time after which a warm queue gets an empty batch: mix kept a queue schedulable after
+/// 200 ms idle and not after 1 s (D90).
+pub const KEEP_ALIVE: Duration = Duration::from_millis(80);
+/// The image of an empty batch: one IB granule of NOPs.
+const WARM_BATCH: [u32; 8] = [crate::gpu::agc::NOP_PAD; 8];
+/// The park kernel as the host runs it (D135): its code and resource registers.
+pub struct ParkProgram {
+    pub code: Buffer,
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    /// Waves of 32 lanes rather than 64.
+    pub wave32: bool,
+}
+
+/// The queue that keeps the compute engine active (D135). On mix a graphics batch that waits in
+/// its IB for a compute queue waits until the OS resets the GPU when no compute queue at all had
+/// work for about a second (B106), and the driver's own submissions can stop that long in the
+/// kernel, where no empty batch can be sent. The keeper always has two parks queued: one wave of
+/// the park kernel each, waiting for a word the CPU writes or for a time limit. The running park
+/// and the one behind it cover any stop shorter than the limit, and no park outlives the process.
+/// The kernel waits for the device's submitted work when memory is freed, so freeing memory ends
+/// the parks first ([`Session::end_parks`]); the keeper parks again at its next look.
+struct Keeper {
+    queue: HwQueue,
+    program: ParkProgram,
+    word: Buffer,
+    /// What a park holds: the program's code and the word.
+    targets: Rc<TargetSet>,
+    /// The newest park's ticket: a park ends once the word reaches its ticket.
+    ticket: u32,
+}
+
+impl Keeper {
+    /// Parks queued at a time: the one running and the one behind it.
+    const PARKS: u64 = 2;
+    /// How long a park lasts unless the CPU ends it first: longer than the driver's submissions
+    /// stopped when a trace started (0.9 s, B106).
+    const LIMIT: Duration = Duration::from_millis(1500);
+    /// How often the CP reads the done word: as the guest's waits poll.
+    const POLL: u32 = 10;
+
+    /// One park: the program, the word, its ticket and the time limit as user data, one wave, and
+    /// a CP wait for the done word the wave writes as it ends. The next park starts after that
+    /// wait: dispatches of a queue overlap unless the CP waits, and two parks running together
+    /// cover no more than one. A CS_PARTIAL_FLUSH would also order them, but the MEC serves no other
+    /// queue of its pipe while it flushes: compute batches of other queues stalled for a second
+    /// (run 20261124-213922); during a WAIT_REG_MEM they do not (run 20261124-125346).
+    fn image(&self, ticket: u32) -> Result<Vec<u32>> {
+        use crate::gpu::regs as host;
+        const COMPUTE_SHADER_EN: u32 = 1;
+        const CS_W32_EN: u32 = 1 << 15;
+        let program = &self.program;
+        let code = program.code.address();
+        let word = self.word.address();
+        let limit = (Self::LIMIT.as_nanos() / 10) as u32;
+        let mut stream = crate::gpu::packets::PacketStream::new_compute();
+        stream.set(host::COMPUTE_PGM_LO, (code >> 8) as u32)?;
+        stream.set(host::COMPUTE_PGM_HI, (code >> 40) as u32 & 0xff)?;
+        stream.set(host::COMPUTE_PGM_RSRC1, program.rsrc1)?;
+        stream.set(host::COMPUTE_PGM_RSRC2, program.rsrc2)?;
+        stream.set(host::COMPUTE_PGM_RSRC3, 0)?;
+        stream.set(host::COMPUTE_TMPRING_SIZE, 0)?;
+        stream.set(host::COMPUTE_RESOURCE_LIMITS, 0)?;
+        stream.set_run(host::COMPUTE_START, &[0, 0, 0])?;
+        stream.set_run(host::COMPUTE_NUM_THREAD, &[1, 1, 1])?;
+        stream.set_run(host::COMPUTE_USER_DATA, &[word as u32, (word >> 32) as u32, ticket, limit])?;
+        let initiator = COMPUTE_SHADER_EN | if program.wave32 { CS_W32_EN } else { 0 };
+        stream.raw_packet(crate::amd::defs::pkt3::DISPATCH_DIRECT, crate::gpu::packets::SHADER_TYPE_COMPUTE, &[1, 1, 1, initiator])?;
+        stream.wait_memory_at_least(word + 4, ticket, Self::POLL)?;
+        stream.pad_to(host_pm4::IB_ALIGNMENT_DWORDS, 0);
+        Ok(stream.into_words())
+    }
+}
+
+impl Drop for Device {
+    /// Ends the keeper's parks, and stops naming their word before it goes.
+    fn drop(&mut self) {
+        self.session.end_parks();
+        self.session.park.set(None);
+    }
+}
+
+/// How often a wait for the paging fence looks at it, feeding the warm queues between looks.
+const PAGING_POLL: Duration = Duration::from_millis(1);
 
 impl Device {
     pub fn enumerate_adapters() -> Result<Vec<AdapterIdentity>> {
@@ -1324,15 +1675,23 @@ impl Device {
             .find(|(_, id)| {
                 id.vendor_id == AmdPrivateAbi::VENDOR_ID
                     && id.device_id == AmdPrivateAbi::DEVICE_ID
-                    && id.driver_version == AmdPrivateAbi::DRIVER_VERSION
+                    && AmdPrivateAbi::accepts_driver(id.driver_version)
                     && id.revision == AmdPrivateAbi::REVISION_ID
             })
             .ok_or_else(|| {
                 Error::unsupported(format!(
-                    "no adapter matches verified profile {}",
-                    AmdPrivateAbi::PROFILE
+                    "no adapter matches verified profile {} (set {} to try another kernel driver)",
+                    AmdPrivateAbi::PROFILE,
+                    AmdPrivateAbi::UNVERIFIED_DRIVER_SWITCH
                 ))
             })?;
+        if !AmdPrivateAbi::verified_driver(identity.driver_version) {
+            crate::diag!(
+                "[wddm] kernel driver {} was not verified with the private ABI {}: using it unchecked",
+                identity.driver_string(),
+                AmdPrivateAbi::PROFILE
+            );
+        }
         let mut caps = D3DKMT_QUERY_GPUMMU_CAPS::default();
         let virtual_address_bits =
             if Kmt::query(adapter.0, KMTQAITYPE_QUERY_GPUMMU_CAPS, &mut caps).is_ok() {
@@ -1347,13 +1706,17 @@ impl Device {
             paging: 0,
             paging_fence: MonitoredFence::NONE,
             fence_timeout: FENCE_TIMEOUT,
-            virtual_address_bits,
             va_end: va::va_end(virtual_address_bits),
             nodes: Vec::new(),
             poisoned: Cell::new(false),
-            fault: RefCell::new(None),
             live_allocations: Cell::new(0),
             queue_timings: RefCell::new(QueueTimings::default()),
+            completion_event: RefCell::new(None),
+            park: Cell::new(None),
+            paging_horizon: Cell::new(0),
+            last_release: Cell::new(ReleaseTiming::default()),
+            slow_releases: Cell::new(0),
+            destroy_assumes_idle: Cell::new(true),
         };
         let mut create = D3DKMT_CREATEDEVICE::default();
         create.Anonymous.hAdapter = s.adapter.0;
@@ -1386,9 +1749,13 @@ impl Device {
             graphics,
             compute: None,
             compute_queues: std::collections::BTreeMap::new(),
-            coherent_imports: false,
+            driver: None,
             last_health_query: std::time::Instant::now(),
             pending_paging: 0,
+            warm: Vec::new(),
+            warm_targets: None,
+            last_feed: None,
+            keeper: None,
         })
     }
 
@@ -1429,17 +1796,6 @@ impl Device {
     pub fn identity(&self) -> &AdapterIdentity {
         &self.session.identity
     }
-    pub fn profile(&self) -> &'static str {
-        AmdPrivateAbi::PROFILE
-    }
-    /// The adapter's engine nodes.
-    pub fn nodes(&self) -> &[NodeInfo] {
-        &self.session.nodes
-    }
-    /// The last serial queued on the graphics queue.
-    pub fn submitted(&self) -> u64 {
-        self.graphics.submitted
-    }
     /// The last serial known complete on the graphics queue.
     pub fn completed(&self) -> u64 {
         self.graphics.completed
@@ -1450,51 +1806,53 @@ impl Device {
             QueueKind::Graphics => self.graphics.completed,
             QueueKind::Compute => self.compute.as_ref().map_or(0, |queue| queue.completed),
             QueueKind::ComputeQueue(index) => self.compute_queues.get(&index).map_or(0, |queue| queue.completed),
+            QueueKind::Driver => self.driver.as_ref().map_or(0, |queue| queue.completed),
+            QueueKind::Keeper => self.keeper.as_ref().map_or(0, |keeper| keeper.queue.completed),
         }
     }
+
+    /// Samples the mapped monitored fence once without polling, retiring or calling KMT.
+    /// Unlike completed_on(), this is a fresh GPU/kernel-written value.
+    pub fn sample_completed_on(&self, queue: QueueKind) -> Option<u64> {
+        let queue = match queue {
+            QueueKind::Graphics => &self.graphics,
+            QueueKind::Compute => self.compute.as_ref()?,
+            QueueKind::ComputeQueue(index) => self.compute_queues.get(&index)?,
+            QueueKind::Driver => self.driver.as_ref()?,
+            QueueKind::Keeper => &self.keeper.as_ref()?.queue,
+        };
+        queue.progress_fence.current()
+    }
+
+    /// Arranges one CPU event signal when this hardware queue reaches `serial`, without waiting.
+    /// The caller retains `event` through device teardown and deduplicates serial registrations.
+    pub(crate) fn notify_completion_on(&self, queue: QueueKind, serial: u64, event: usize) -> Result<()> {
+        let queue = match queue {
+            QueueKind::Graphics => Some(&self.graphics),
+            QueueKind::Compute => self.compute.as_ref(),
+            QueueKind::ComputeQueue(index) => self.compute_queues.get(&index),
+            QueueKind::Driver => self.driver.as_ref(),
+            QueueKind::Keeper => self.keeper.as_ref().map(|keeper| &keeper.queue),
+        }.ok_or_else(|| Error::invalid("cannot notify completion on an unopened hardware queue"))?;
+        KmtFenceWait { device: self.session.device, fence: &queue.progress_fence }.notify(serial, event as _)
+    }
+
+    pub(crate) fn driver_front_serial(&self) -> Option<u64> {
+        self.driver.as_ref()?.in_flight.front().map(|batch| batch.serial)
+    }
+
+    /// Installs the single shared notification event's owner before any asynchronous waits.
+    pub(crate) fn retain_completion_event<T: Send + Sync + 'static>(&self, event: Arc<T>) {
+        let mut retained = self.session.completion_event.borrow_mut();
+        assert!(retained.is_none(), "one completion event per device");
+        *retained = Some(event);
+    }
+
     pub fn live_allocations(&self) -> usize {
         self.session.live_allocations.get()
     }
     pub fn is_faulted(&self) -> bool {
         self.session.poisoned.get()
-    }
-    /// The identifier the KMD assigned to the graphics queue.
-    pub fn queue_id(&self) -> u32 {
-        self.graphics.id
-    }
-    /// Where dxgkrnl mapped the graphics queue's progress fence in this process's GPU VA space.
-    pub fn queue_fence_gpu_va(&self) -> u64 {
-        self.graphics.progress_fence_gpu_va
-    }
-    /// Where dxgkrnl mapped the compute queue's progress fence, once the queue is open.
-    pub fn compute_queue_fence_gpu_va(&self) -> Option<u64> {
-        self.compute
-            .as_ref()
-            .map(|queue| queue.progress_fence_gpu_va)
-    }
-    /// The identifier of the compute queue, once [`Self::open_compute_queue`] created it.
-    pub fn compute_queue_id(&self) -> Option<u32> {
-        self.compute.as_ref().map(|q| q.id)
-    }
-    /// The GPU VA bit count from QUERY_GPUMMU_CAPS (0 when the query failed).
-    pub fn virtual_address_bits(&self) -> u32 {
-        self.session.virtual_address_bits
-    }
-    /// The highest GPU VA any mapping may use.
-    pub fn va_end(&self) -> u64 {
-        self.session.va_end
-    }
-    /// Submissions in flight on the graphics queue.
-    pub fn in_flight(&self) -> usize {
-        self.graphics.in_flight.len()
-    }
-    /// Retired IBs the graphics queue keeps for reuse.
-    pub fn pooled_ibs(&self) -> usize {
-        self.graphics.free_ibs.len()
-    }
-    /// The KMD's view of the device recorded when it was quarantined, if it was.
-    pub fn fault_report(&self) -> Option<DeviceState> {
-        self.session.fault.borrow().clone()
     }
 
     /// Asks the KMD for the device's execution state, then its page-fault state (faulted VA,
@@ -1531,17 +1889,38 @@ impl Device {
 
     pub fn open_guest_compute_queue(&mut self, index: u8) -> Result<u32> {
         if index == 0 { return self.open_compute_queue(); }
-        if index > 56 { return Err(Error::invalid("compute queue index exceeds the guest queue range")); }
+        if index > MAX_GUEST_COMPUTE_QUEUE { return Err(Error::invalid("compute queue index exceeds the guest queue range")); }
         if let Some(queue) = self.compute_queues.get(&index) { return Ok(queue.id); }
         self.session.healthy()?;
-        let node = self.session.nodes.iter().find(|n| n.name.to_ascii_lowercase().contains("compute")).map(|n| n.ordinal).ok_or_else(|| Error::unsupported("the adapter reports no compute node"))?;
+        let node = self.compute_node()?;
         let queue = HwQueue::create(&self.session, QueueKind::ComputeQueue(index), node)?;
         let id = queue.id;
         self.compute_queues.insert(index, queue);
         Ok(id)
     }
 
-    pub fn use_coherent_host_imports(&mut self) { self.coherent_imports = true; }
+    /// Opens [`QueueKind::Driver`], a hardware queue of the driver's own on the compute node, and
+    /// returns its KMD queue identifier. No title submission goes there.
+    pub fn open_driver_queue(&mut self) -> Result<u32> {
+        if let Some(queue) = &self.driver {
+            return Ok(queue.id);
+        }
+        self.session.healthy()?;
+        let node = self.compute_node()?;
+        let queue = HwQueue::create(&self.session, QueueKind::Driver, node)?;
+        let id = queue.id;
+        self.driver = Some(queue);
+        Ok(id)
+    }
+
+    fn compute_node(&self) -> Result<u32> {
+        self.session
+            .nodes
+            .iter()
+            .find(|n| n.name.to_ascii_lowercase().contains("compute"))
+            .map(|n| n.ordinal)
+            .ok_or_else(|| Error::unsupported("the adapter reports no compute node"))
+    }
 
     pub fn check_async_health(&mut self) -> Result<()> {
         self.session.healthy()?;
@@ -1555,31 +1934,11 @@ impl Device {
         Ok(())
     }
 
-    /// A CPU-visible buffer the GPU writes and the CPU reads back (GL2 bypass).
-    pub fn allocate(&mut self, requested: usize) -> Result<Buffer> {
-        self.allocate_kind(requested, MemoryKind::Readback)
-    }
-
     /// A buffer whose GPU mapping permits instruction fetch, for shader code. The AMD private
     /// allocation records are those of a cached data buffer; executability is the OS GPU-VA
     /// protection (`Execute`), which the KMD turns into executable page-table entries.
     pub fn allocate_executable(&mut self, requested: usize) -> Result<Buffer> {
         self.allocate_kind(requested, MemoryKind::Code)
-    }
-
-    /// Experiment S5 only: shader-code memory the validator treats as code, mapped without the
-    /// Execute protection, to measure whether the GPU MMU enforces no-execute. A dispatch from it
-    /// is expected to page-fault when enforcement is on.
-    pub fn allocate_code_without_execute(&mut self, requested: usize) -> Result<Buffer> {
-        Ok(Buffer {
-            allocation: Rc::new(allocate_mapped(
-                &self.session,
-                requested,
-                MemoryKind::Code,
-                false,
-                Placement::RuntimeWindow,
-            )?),
-        })
     }
 
     /// This process's video-memory budget and usage in the local and non-local segment groups.
@@ -1613,9 +1972,35 @@ impl Device {
                 &self.session,
                 requested,
                 kind,
-                Placement::RuntimeWindow,
             )?),
         })
+    }
+
+    /// A buffer of `kind` at the GPU address `address`, which nothing may hold yet: where a
+    /// frame snapshot's driver memory was (PLAN.html §15.4). The driver itself never chooses
+    /// addresses for its memory.
+    #[cfg(feature = "capture")]
+    pub fn allocate_kind_at(&mut self, address: u64, requested: usize, kind: MemoryKind) -> Result<Buffer> {
+        if address == 0 || address % GPU_PAGE_BYTES as u64 != 0 {
+            return Err(Error::invalid(format!("0x{address:x} is not a page-aligned GPU address")));
+        }
+        Ok(Buffer { allocation: Rc::new(allocate_raw_at(&self.session, requested, kind, address)?) })
+    }
+
+    /// Device memory in the local heap (PAL's `GpuHeapLocal`), at `address` (anywhere in the
+    /// runtime window when it is 0) and mapped for the CPU, the last-level cache on when `mall`:
+    /// the frame player puts a snapshot's memory there to measure what the place of guest memory
+    /// costs (B103, B104). The driver itself never allocates from the local heap.
+    #[cfg(feature = "capture")]
+    pub fn allocate_local(&mut self, requested: usize, address: u64, mall: bool) -> Result<Buffer> {
+        self.session.healthy()?;
+        if requested == 0 || requested > u32::MAX as usize - (AmdPrivateAbi::BUFFER_ALIGNMENT - 1) || address % GPU_PAGE_BYTES as u64 != 0 {
+            return Err(Error::invalid("local memory of no size, too large, or at an address off a page"));
+        }
+        let size = requested.next_multiple_of(AmdPrivateAbi::BUFFER_ALIGNMENT);
+        let policy = CachePolicy { mtype: CachePolicy::GL2_CACHED.mtype, mall_policy: if mall { 0 } else { CachePolicy::GL2_CACHED.mall_policy } };
+        let (private_data, records) = AmdPrivateAbi.local_allocation_with(size as u32, policy);
+        Ok(Buffer { allocation: Rc::new(allocate_records_at(&self.session, size, MemoryKind::Data, address, &private_data, records)?) })
     }
 
     /// An attribute ring in the runtime window, GL2-cached, with room to start on a 2 MiB
@@ -1628,11 +2013,7 @@ impl Device {
         let address = buffer
             .address()
             .next_multiple_of(va::ATTRIBUTE_RING_ALIGNMENT);
-        Ok(AttributeRing {
-            buffer,
-            address,
-            bytes: va::ATTRIBUTE_RING_BYTES,
-        })
+        Ok(AttributeRing { buffer, address })
     }
 
     /// Reserves the GPU VA window `[base, base + size)` (64 KiB aligned) with the adapter, so
@@ -1646,33 +2027,6 @@ impl Device {
     /// tiled resources map their null tiles to).
     pub fn reserve_va_zero(&mut self, base: u64, size: u64) -> Result<VaReservation> {
         self.reserve_va_with(base, size, D3DDDIGPUVA_RESERVE_ZERO)
-    }
-
-    /// Maps `[address, address + bytes)` of a reservation made by [`Self::reserve_va_zero`] to
-    /// the zero page again. An allocation mapped inside a reservation leaves no mapping at all
-    /// behind when it is destroyed, not the reservation's zero page: the device then faults on
-    /// what had read zero before the allocation came. The caller has waited for the allocation's
-    /// users.
-    pub fn map_zero(&mut self, reservation: &VaReservation, address: u64, bytes: u64) -> Result<()> {
-        check_fixed(&self.session, reservation, address, bytes as usize, GPU_PAGE_BYTES as u64)?;
-        if bytes == 0 || bytes % GPU_PAGE_BYTES as u64 != 0 {
-            return Err(Error::invalid(format!("the zero mapping 0x{address:x}+0x{bytes:x} is not whole pages")));
-        }
-        self.session.healthy()?;
-        const GPU_VA_ZERO: u64 = 1 << 2;
-        let mut map = D3DDDI_MAPGPUVIRTUALADDRESS {
-            hPagingQueue: self.session.paging,
-            BaseAddress: address,
-            SizeInPages: bytes / GPU_PAGE_BYTES as u64,
-            ..Default::default()
-        };
-        map.Protection.Anonymous.Value = GPU_VA_ZERO;
-        Kmt::status(unsafe { D3DKMTMapGpuVirtualAddress(&mut map) }, "MapGpuVirtualAddress(zero)")?;
-        if map.VirtualAddress != address {
-            self.session.poison("a zero mapping was placed at another virtual address");
-            return Err(Error::new(ErrorKind::DeviceLost, "a zero mapping changed virtual address"));
-        }
-        self.session.wait_paging(map.PagingFenceValue)
     }
 
     fn reserve_va_with(&mut self, base: u64, size: u64, kind: i32) -> Result<VaReservation> {
@@ -1729,43 +2083,23 @@ impl Device {
         Ok(reservation)
     }
 
-    /// A device buffer of `kind` mapped at the fixed GPU address `address` (64 KiB aligned)
-    /// inside `reservation`.
-    pub fn allocate_at(
-        &mut self,
-        requested: usize,
-        kind: MemoryKind,
-        address: u64,
-        reservation: &VaReservation,
-    ) -> Result<Buffer> {
-        Ok(Buffer {
-            allocation: Rc::new(allocate_raw(
-                &self.session,
-                requested,
-                kind,
-                Placement::Fixed {
-                    address,
-                    reservation,
-                },
-            )?),
-        })
-    }
-
     /// Imports `bytes` of host memory at `memory` as a pinned AMD allocation (lfrb's
     /// host-pointer records) mapped at the fixed GPU address `address` inside `reservation`, and
     /// makes it resident. `memory` and `address` are page aligned and `bytes` is a whole number
-    /// of pages, at most 128 MiB. The CPU view of the returned buffer is `memory` itself.
+    /// of pages, at most 128 MiB. The allocation uses the GL2 policy `cache`. The CPU view of
+    /// the returned buffer is `memory` itself.
     ///
     /// # Safety
     ///
     /// `memory` must stay committed, readable and writable, and must not be freed or
     /// re-protected while the buffer or any submission that uses it lives.
-    pub unsafe fn import_host_memory(
+    pub unsafe fn import_host_memory_with(
         &mut self,
         memory: *mut u8,
         bytes: usize,
         address: u64,
         reservation: &VaReservation,
+        cache: ImportCache,
     ) -> Result<Buffer> {
         self.session.healthy()?;
         let page = AmdPrivateAbi::HOST_ALIGNMENT;
@@ -1780,7 +2114,13 @@ impl Device {
             )));
         }
         check_fixed(&self.session, reservation, address, bytes, page as u64)?;
-        let (private_data, mut records) = if self.coherent_imports { AmdPrivateAbi.host_allocation_with_policy(bytes as u32, address, CachePolicy::GL2_BYPASS) } else { AmdPrivateAbi.host_allocation(bytes as u32, address) };
+        let policy = match cache {
+            ImportCache::Bypass => CachePolicy::GL2_BYPASS,
+            ImportCache::Cached => CachePolicy::GL2_CACHED,
+            ImportCache::Noncoherent => CachePolicy::GL2_NONCOHERENT,
+            ImportCache::Coherent => CachePolicy::GL2_COHERENT,
+        };
+        let (private_data, mut records) = AmdPrivateAbi.host_allocation_with_policy(bytes as u32, address, policy);
         let mut a = Allocation::new(&self.session, MemoryKind::Data);
         a.size = bytes;
         a.reservation = Some(reservation.inner.clone());
@@ -1801,26 +2141,162 @@ impl Device {
         })
     }
 
-    /// Waits for the paging work imports queued since the last call.
+    /// Leaves the paging work queued since the last call to the GPU: every hardware queue waits
+    /// for it on the GPU before its next batch, and this thread does not wait at all. PAL makes
+    /// a queue wait for its mapping fence the same way after a remap (`Transport::WaitQueue`,
+    /// D153). Mappings only GPU work reads need nothing more; what the CPU does next with memory
+    /// a mapping change let go of (destroying it, unmapping its alias) still needs
+    /// [`Self::settle_paging`].
+    pub fn defer_paging(&mut self) {
+        let target = std::mem::take(&mut self.pending_paging);
+        if target > self.session.paging_horizon.get() {
+            self.session.paging_horizon.set(target);
+        }
+    }
+
+    /// Waits for the paging work imports queued since the last call. The wait looks at the
+    /// fence and feeds the warm queues between looks (B106); without a CPU-visible fence value,
+    /// and past the deadline, it blocks on the fence, which quarantines the device on a timeout.
     pub fn settle_paging(&mut self) -> Result<()> {
         let target = std::mem::take(&mut self.pending_paging);
         if target == 0 {
             return Ok(());
         }
         let started = std::time::Instant::now();
-        let settled = self.session.wait_paging(target);
+        crate::gpu::agc::service_trace(format_args!("wait for paging fence {target}"));
+        let settled = loop {
+            match self.session.paging_fence.current() {
+                Some(value) if value >= target => {
+                    fence(Ordering::SeqCst);
+                    break Ok(());
+                }
+                Some(_) if started.elapsed() < PAGING_TIMEOUT => {
+                    if let Err(error) = self.feed_warm(std::time::Instant::now()) {
+                        break Err(error);
+                    }
+                    std::thread::sleep(PAGING_POLL);
+                }
+                _ => break self.session.wait_paging(target),
+            }
+        };
         self.session.queue_timings.borrow_mut().paging_nanos += started.elapsed().as_nanos();
+        crate::gpu::agc::service_trace(format_args!("paging fence {target} after {:?}", started.elapsed()));
         settled
+    }
+
+    /// Keeps hardware queue `kind` schedulable from now on: when it has had no work for
+    /// [`KEEP_ALIVE`], [`Self::feed_warm`] gives it an empty batch. `fed` is when work last went
+    /// there (long ago for a queue that has never run, so it gets one at the next look).
+    pub fn keep_warm(&mut self, kind: QueueKind, fed: std::time::Instant) -> Result<()> {
+        if self.warm_targets.is_none() {
+            self.warm_targets = Some(self.share_targets(&[])?);
+        }
+        if !self.warm.iter().any(|warm| warm.kind == kind) {
+            self.warm.push(WarmQueue { kind, fed, pending: None });
+        }
+        Ok(())
+    }
+
+    /// Gives every warm queue idle for [`KEEP_ALIVE`] an empty batch, one at a time, while its
+    /// previous one is done (D90, D91). The device thread calls it at each poll, and the device
+    /// Ends the keeper's parks now (D135), as freeing memory does: a failing process feeds the
+    /// keeper no more (D149).
+    pub fn end_parks(&self) {
+        self.session.end_parks();
+    }
+
+    /// itself wherever it may wait long (between imports, waiting for paging), so that no step
+    /// leaves a queue to go cold (B106). An empty batch uses no memory: it waits for no paging.
+    pub fn feed_warm(&mut self, now: std::time::Instant) -> Result<()> {
+        if let Some(last) = self.last_feed.replace(now) {
+            let gap = now.saturating_duration_since(last).as_nanos();
+            let mut timings = self.session.queue_timings.borrow_mut();
+            timings.warm_gap_nanos = timings.warm_gap_nanos.max(gap);
+        }
+        if self.session.healthy().is_err() {
+            return Ok(());
+        }
+        self.keep_parks()?;
+        let Some(targets) = self.warm_targets.clone() else { return Ok(()) };
+        self.poll();
+        for index in 0..self.warm.len() {
+            let (kind, fed, pending) = (self.warm[index].kind, self.warm[index].fed, self.warm[index].pending);
+            if pending.is_some_and(|serial| self.completed_on(kind) < serial)
+                || now.saturating_duration_since(fed) < KEEP_ALIVE
+                || !self.hw_queue(kind).is_ok_and(|queue| queue.in_flight.len() < MAX_IN_FLIGHT)
+            {
+                continue;
+            }
+            let held = Held::Shared { set: targets.clone(), extra: Vec::new() };
+            let serial = self.hw_queue(kind)?.submit_images(&[], &[WARM_BATCH.to_vec()], held)?;
+            self.session.queue_timings.borrow_mut().warm_batches += 1;
+            let warm = &mut self.warm[index];
+            warm.pending = Some(serial);
+            warm.fed = now;
+        }
+        Ok(())
+    }
+
+    /// Keeps the compute engine active from now on with `program` (D135): a queue of its own runs
+    /// parks, two at a time, topped up at every look at the warm queues ([`Self::feed_warm`]).
+    pub fn keep_engine_active(&mut self, program: ParkProgram) -> Result<()> {
+        self.session.healthy()?;
+        if self.keeper.is_some() {
+            return Err(Error::invalid("the compute engine is kept active already"));
+        }
+        let node = self.compute_node()?;
+        let queue = HwQueue::create(&self.session, QueueKind::Keeper, node)?;
+        let mut word = self.allocate_kind(4096, MemoryKind::Readback)?;
+        word.fill(0)?;
+        let (base, _) = word.mapping().ok_or_else(|| Error::invalid("the keeper's word is not CPU-mapped"))?;
+        let base = std::ptr::NonNull::new(base.cast::<u32>()).ok_or_else(|| Error::invalid("the keeper's word is not CPU-mapped"))?;
+        let targets = self.share_targets(&[&program.code, &word])?;
+        self.keeper = Some(Keeper { queue, program, word, targets, ticket: 0 });
+        // The word stays named until the device drops, which ends the parks first.
+        self.session.park.set(Some((base, 0)));
+        self.keep_parks()
+    }
+
+    /// Tops the keeper up to [`Keeper::PARKS`] parks.
+    fn keep_parks(&mut self) -> Result<()> {
+        let Some(keeper) = &mut self.keeper else { return Ok(()) };
+        keeper.queue.poll();
+        while keeper.queue.submitted - keeper.queue.completed < Keeper::PARKS {
+            let ticket = keeper.ticket.wrapping_add(1);
+            let image = keeper.image(ticket)?;
+            let held = Held::Shared { set: keeper.targets.clone(), extra: Vec::new() };
+            keeper.queue.submit_images(&[], &[image], held)?;
+            keeper.ticket = ticket;
+            // Freeing memory sets the word to the newest ticket, which ends every park.
+            if let Some((word, _)) = self.session.park.get() {
+                self.session.park.set(Some((word, ticket)));
+            }
+            self.session.queue_timings.borrow_mut().parks += 1;
+        }
+        Ok(())
+    }
+
+    /// Work went to `queue`: a warm queue needs no empty batch for a while.
+    fn fed(&mut self, queue: QueueKind) {
+        if let Some(warm) = self.warm.iter_mut().find(|warm| warm.kind == queue) {
+            warm.fed = std::time::Instant::now();
+        }
     }
 
     pub fn take_queue_timings(&self) -> QueueTimings { std::mem::take(&mut *self.session.queue_timings.borrow_mut()) }
 
-    /// Waits until no queued submission uses `buffer`, then retires those that did. Returns
-    /// whether `buffer` then holds its memory alone, so that dropping it destroys the memory.
-    pub fn await_buffer(&mut self, buffer: &Buffer) -> Result<bool> {
-        buffer.allocation.await_gpu()?;
-        self.poll();
-        Ok(Rc::strong_count(&buffer.allocation) == 1)
+    /// What releasing this device's last allocation cost in the kernel (B118).
+    pub fn last_release(&self) -> ReleaseTiming {
+        self.session.last_release.get()
+    }
+
+    /// Whether DestroyAllocation2 is told that the allocation is not in use (B118, D154); on by
+    /// default. No queued submission uses an allocation when the backend releases it: a
+    /// submission keeps what it uses until it retires. Without the flag the kernel waits for all
+    /// of the device's submitted work before it releases a host import, a graphics batch waiting
+    /// in its IB for the thread that releases included; off only to show that wait.
+    pub fn destroy_assuming_idle(&self, on: bool) {
+        self.session.destroy_assumes_idle.set(on);
     }
 
     /// Queues host-format PM4 as one IB on the graphics queue without waiting and
@@ -1853,18 +2329,34 @@ impl Device {
         self.session.healthy()?;
         self.settle_paging()?;
         let held = self.hold(targets)?;
-        self.hw_queue(queue)?.submit(words, Held::Listed(held), layout)
+        let serial = self.hw_queue(queue)?.submit(words, Held::Listed(held), layout)?;
+        self.fed(queue);
+        Ok(serial)
     }
 
     /// Queues IBs already written, each a multiple of 8 dwords, on `queue` without waiting and
     /// returns the submission's serial. `targets` are what they use besides the IBs.
     pub fn queue_images(&mut self, queue: QueueKind, images: &[Vec<u32>], targets: &Rc<TargetSet>) -> Result<u64> {
+        self.queue_images_after(queue, &[], images, targets)
+    }
+
+    /// [`Self::queue_images`] after the state-restore IB `preamble` (see `HwQueue::submit_images`).
+    pub fn queue_images_after(&mut self, queue: QueueKind, preamble: &[u32], images: &[Vec<u32>], targets: &Rc<TargetSet>) -> Result<u64> {
+        self.queue_images_after_with_extra(queue, preamble, images, targets, &[])
+    }
+
+    /// A stable resident set plus private allocations used only by this submission. The extras
+    /// get their own fence uses and are retained without rebuilding or walking the shared set.
+    pub fn queue_images_after_with_extra(&mut self, queue: QueueKind, preamble: &[u32], images: &[Vec<u32>], targets: &Rc<TargetSet>, extra: &[&Buffer]) -> Result<u64> {
         self.session.healthy()?;
         self.settle_paging()?;
         if !Rc::ptr_eq(&self.session, &targets.session) {
             return Err(Error::invalid("submission targets belong to another device"));
         }
-        self.hw_queue(queue)?.submit_images(images, Held::Shared(targets.clone()))
+        let extra = self.hold(extra)?;
+        let serial = self.hw_queue(queue)?.submit_images(preamble, images, Held::Shared { set: targets.clone(), extra })?;
+        self.fed(queue);
+        Ok(serial)
     }
 
     /// Holds `targets` as one set a run of submissions shares ([`Self::queue_images`]). Dropping
@@ -1887,6 +2379,8 @@ impl Device {
                 .as_mut()
                 .ok_or_else(|| Error::invalid("the compute queue is not open")),
             QueueKind::ComputeQueue(index) => self.compute_queues.get_mut(&index).ok_or_else(|| Error::invalid("the guest compute queue is not open")),
+            QueueKind::Driver => self.driver.as_mut().ok_or_else(|| Error::invalid("the driver's queue is not open")),
+            QueueKind::Keeper => self.keeper.as_mut().map(|keeper| &mut keeper.queue).ok_or_else(|| Error::invalid("the keeper is not running")),
         }
     }
 
@@ -1915,7 +2409,17 @@ impl Device {
             compute.wait(serial)?;
         }
         for compute in self.compute_queues.values_mut() { compute.wait(compute.submitted)?; }
+        if let Some(driver) = &mut self.driver {
+            let serial = driver.submitted;
+            driver.wait(serial)?;
+        }
         Ok(())
+    }
+
+    /// True when every queue had completed its submissions at the last [`Self::poll`].
+    pub fn is_idle(&self) -> bool {
+        let optional = self.compute.iter().chain(&self.driver);
+        std::iter::once(&self.graphics).chain(optional).chain(self.compute_queues.values()).all(|queue| queue.completed >= queue.submitted)
     }
 
     /// Retires every submission the progress fences show complete and returns the graphics
@@ -1924,6 +2428,12 @@ impl Device {
         for compute in self.compute_queues.values_mut() { compute.poll(); }
         if let Some(compute) = &mut self.compute {
             compute.poll();
+        }
+        if let Some(driver) = &mut self.driver {
+            driver.poll();
+        }
+        if let Some(keeper) = &mut self.keeper {
+            keeper.queue.poll();
         }
         self.graphics.poll()
     }
@@ -1950,18 +2460,4 @@ impl Device {
 }
 
 impl Device {
-    pub fn abi_fixture() -> Vec<u8> {
-        let (a, b) = AmdPrivateAbi.allocation(AmdPrivateAbi::BUFFER_ALIGNMENT as u32);
-        [
-            AmdPrivateAbi.context().as_slice(),
-            AmdPrivateAbi.queue().as_slice(),
-            a.as_slice(),
-            b.as_slice(),
-            AmdPrivateAbi
-                .submission(ABI_FIXTURE_GPU_ADDRESS, ABI_FIXTURE_IB_BYTES)
-                .unwrap()
-                .as_slice(),
-        ]
-        .concat()
-    }
 }

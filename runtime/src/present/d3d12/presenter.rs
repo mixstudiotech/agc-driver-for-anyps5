@@ -748,11 +748,44 @@ impl D3d12Presenter {
         }
     }
 
+    /// Waits until the slot frame `frame` goes to is free: D3D12 has copied the frame before it
+    /// there. The native device's own GPU wait for that then never blocks, even when the D3D12
+    /// device goes away later; a device already gone fails it with [`ErrorKind::DeviceLost`].
+    pub fn wait_slot(&self, frame: u64) -> Result<()> {
+        if let Some(reason) = self.removed_reason() {
+            return Err(Error::new(ErrorKind::DeviceLost, format!("the D3D12 device was removed: {reason}")));
+        }
+        match self.schedule.reuse_wait(frame) {
+            Some(previous) => self.wait_copied(previous).map_err(|error| self.lost_or(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the slot frame `frame` goes to is free now: [`Self::wait_slot`] without the wait
+    /// (D155). A device already gone fails it with [`ErrorKind::DeviceLost`].
+    pub fn slot_free(&self, frame: u64) -> Result<bool> {
+        if let Some(reason) = self.removed_reason() {
+            return Err(Error::new(ErrorKind::DeviceLost, format!("the D3D12 device was removed: {reason}")));
+        }
+        Ok(self.schedule.reuse_wait(frame).is_none_or(|previous| self.copied() >= previous))
+    }
+
     /// Presents frame `frame` (the previous frame + 1): with shared slots the queue first waits
     /// for F_ready = frame; it copies the frame's slot into the back buffer, signals
     /// F_copy = frame and presents with the configured sync mode. The caller waits on
-    /// [`Self::wait_for_frame`] beforehand.
+    /// [`Self::wait_for_frame`] beforehand. A removed D3D12 device fails it with
+    /// [`ErrorKind::DeviceLost`], whichever call noticed.
     pub fn present(&mut self, frame: u64) -> Result<()> {
+        self.queue(frame, true)
+    }
+
+    /// [`Self::present`], or, when not `show`, everything but the Present: the swap chain had no
+    /// room for the frame, and F_copy must still reach it so its slot can be used again.
+    pub fn queue(&mut self, frame: u64, show: bool) -> Result<()> {
+        self.queue_frame(frame, show).map_err(|error| self.lost_or(error))
+    }
+
+    fn queue_frame(&mut self, frame: u64, show: bool) -> Result<()> {
         if frame != self.frames + 1 {
             return Err(Error::invalid(format!(
                 "frame {frame} presented after frame {}",
@@ -818,9 +851,9 @@ impl D3d12Presenter {
             if let Err(error) = self.queue.Signal(&self.copy_fence, frame) {
                 return Err(self.device_error(error, "Queue::Signal(F_copy)"));
             }
-            if let Target::Swapchain {
+            if let (true, Target::Swapchain {
                 swapchain, tearing, ..
-            } = &self.target
+            }) = (show, &self.target)
             {
                 let (interval, flags) = match self.config.sync {
                     SyncMode::Fifo => (1, DXGI_PRESENT(0)),
@@ -836,6 +869,22 @@ impl D3d12Presenter {
             }
         }
         self.frames = frame;
+        Ok(())
+    }
+
+    /// `error` as device loss when the D3D12 device is gone: a removed device fails every call.
+    fn lost_or(&self, error: Error) -> Error {
+        match self.removed_reason() {
+            Some(reason) if error.kind != ErrorKind::DeviceLost => Error::new(ErrorKind::DeviceLost, format!("{} (the D3D12 device was removed: {reason})", error.message)),
+            _ => error,
+        }
+    }
+
+    /// Removes the D3D12 device, as the system does on a display reset or a Remote Desktop
+    /// reconnect (`ID3D12Device5::RemoveDevice`), for tests of the recovery.
+    pub fn remove_device(&self) -> Result<()> {
+        let device: ID3D12Device5 = hr(self.device.cast(), "ID3D12Device5")?;
+        unsafe { device.RemoveDevice() };
         Ok(())
     }
 

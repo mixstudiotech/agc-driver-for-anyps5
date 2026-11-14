@@ -4,8 +4,8 @@
 #![allow(dead_code)]
 
 use shader::{
-    AttributeRingAbi, CodeRegion, CompileOptions, Compiler, Linkage, ShaderInterface, ShaderStage,
-    TargetIsa, VertexStage,
+    AttributeRingAbi, CodeRegion, CompileOptions, Compiler, EsInput, Linkage, ShaderInterface,
+    ShaderStage, TargetIsa, VertexStage,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -119,6 +119,8 @@ pub fn read_golden(cpu: &str) -> BTreeMap<String, Golden> {
 pub const LUT: u64 = 0x7_0000_0000;
 /// The GDS buffer of `gds_` cases.
 pub const GDS: u64 = 0x6_0000_0000;
+/// The link cell of the `call_*` cases: the fourth of a table.
+pub const LINK_CELL: shader::link_requests::LinkCell = shader::link_requests::LinkCell { table: 0x4_0000_0000, offset: 0x40 };
 /// The attribute ring of the `ring_*` cases.
 pub const RING: AttributeRingAbi = AttributeRingAbi {
     address: 0x5_0000_0000,
@@ -127,8 +129,8 @@ pub const RING: AttributeRingAbi = AttributeRingAbi {
 
 /// The interface a case compiles with, chosen by its name: `lut_*` convert descriptors,
 /// `ps_known_*` and `dual_*` know the user SGPR count (so pixel shaders hoist parameter loads),
-/// `dual_*` blend with two sources, `zonly_*` have depth but no colour export memory, and
-/// `ring_*` store parameters to an attribute ring.
+/// `dual_*` blend with two sources, `zonly_*` have depth but no colour export memory,
+/// `ring_*` store parameters to an attribute ring, and `call_*` have a link cell.
 pub fn interface(name: &str) -> ShaderInterface {
     let zonly = name.starts_with("zonly_");
     let ring = name.starts_with("ring_");
@@ -149,6 +151,7 @@ pub fn interface(name: &str) -> ShaderInterface {
             guest_code_address: Some(GUEST),
             user_sgpr_count: Some(14),
             guest_pgm_rsrc2: Some((14 << 1) | (3 << 16)),
+            es_input: EsInput::Domain,
             ..ShaderInterface::default()
         };
     }
@@ -170,6 +173,7 @@ pub fn interface(name: &str) -> ShaderInterface {
         attribute_ring: ring.then_some(RING),
         guest_pgm_rsrc2: ring.then_some(3 << 16),
         gds_buffer: name.starts_with("gds_").then_some(GDS),
+        link_cell: name.starts_with("call_").then_some(LINK_CELL),
         ..ShaderInterface::default()
     }
 }

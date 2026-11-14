@@ -1,10 +1,7 @@
-//! The seam between the Agc front end and a target GPU (decisions D13, D14).
+//! Typed AGC commands and the operations that need a live GPU target.
 //!
-//! The front end turns each Agc call into an [`Op`]: what the title asked for, in the guest's
-//! terms (guest registers, guest addresses, PS5 enums), with nothing of the target in it. A
-//! [`Target`] says how many dwords each op takes in a command buffer and gives every recorded
-//! buffer a [`Recorder`] that writes the ops in the target's command format. AMD (gfx11.5 and
-//! gfx12) is the first target; Mali and Adreno implement the same traits.
+//! The ABI expresses command calls as an [`Op`] for the host encoder. The target opens the
+//! device and translates shader objects for it.
 
 use crate::{ir::RegisterBank, Result};
 
@@ -50,6 +47,8 @@ pub enum Notice {
     WaitFlipDone { video_out: u32, buffer: i32 },
     /// `sceAgc{Acb,Dcb}ResetQueue`: the queue's state back to its defaults.
     ResetQueue { operation: u32, state: u32 },
+    /// The first packet of the SDK's context push/pop/clear sequence.
+    ContextState { operation: u32, dwords: u32 },
     /// `sceAgc*Rewind`: the command processor waits here until the packet is made valid.
     Rewind { valid: bool },
 }
@@ -107,6 +106,9 @@ impl DrawModifier {
 }
 
 /// One Agc command, as the title recorded it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarkerKind { Set, Push, Pop }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op<'a> {
     /// `count` dwords the command processor skips (`sceAgc*Nop`); `payload` words, when given,
@@ -122,38 +124,38 @@ pub enum Op<'a> {
     /// (`Set*RegistersIndirect`).
     SetRegistersIndirect { bank: RegisterBank, address: u64, count: u32 },
     /// A debug marker: `Some(text)` opens a scope, `None` closes the innermost one.
-    Marker { text: Option<&'a [u8]> },
+    Marker { text: Option<&'a [u8]>, color: u32, kind: MarkerKind },
     /// `sceAgcDcbGetLodStats`: the report written to `address`, when the GPU gets here (0: none).
     LodStats { address: u64, bytes: u32 },
     Notice(Notice),
     /// Guest ACQUIRE_MEM: the CB/DB flushes of `cb_db` (guest COHER_CNTL bits) and the cache
     /// actions of `gcr` (guest GCR_CNTL) before what follows; `pfp` makes the prefetch parser
     /// wait as well. `ranged` when the guest limited the actions to part of memory.
-    Acquire { pfp: bool, cb_db: u32, gcr: u32, ranged: bool },
+    Acquire { pfp: bool, cb_db: u32, gcr: u32, ranged: bool, base: u64, size: u64, poll: u32 },
     /// Guest RELEASE_MEM: once `event` has happened, the cache actions of `gcr` (guest
     /// RELEASE_MEM_OP bits 12 to 23), then `data` at `address` and the guest interrupt
     /// `interrupt` with `context`.
-    Release { event: u32, gcr: u32, address: u64, data: ReleaseData, interrupt: u32, context: u32 },
+    Release { event: u32, gcr: u32, address: u64, data: ReleaseData, interrupt: u32, context: u32, destination: u32, cache_policy: u32 },
     /// Guest EVENT_WRITE of `event`, with `address` for the occlusion dumps.
     Event { event: u32, address: u64 },
     /// Guest WRITE_DATA of `values` to `address` (guest destination select `dst`).
-    WriteData { dst: u32, pfp: bool, address: u64, values: &'a [u32], increment: bool, confirm: bool },
+    WriteData { dst: u32, pfp: bool, address: u64, values: &'a [u32], increment: bool, confirm: bool, abi_control: u32 },
     /// Guest COPY_DATA (guest source and destination selects).
-    CopyData { src: u32, dst: u32, pfp: bool, source: u64, destination: u64, item64: bool, confirm: bool },
-    DmaData { pfp: bool, source: DmaEnd, destination: DmaEnd, bytes: u32, wait_previous: bool, confirm: bool },
+    CopyData { src: u32, dst: u32, pfp: bool, source: u64, destination: u64, item64: bool, confirm: bool, abi_control: u32 },
+    DmaData { pfp: bool, source: DmaEnd, destination: DmaEnd, bytes: u32, wait_previous: bool, confirm: bool, abi_control: u32 },
     /// Guest ATOMIC_MEM (gfx10 GL2 atomic `op`, `command` 0 to 3).
-    AtomicMem { op: u32, command: u32, address: u64, source: u64, compare: u64, interval: u32 },
+    AtomicMem { op: u32, command: u32, address: u64, source: u64, compare: u64, interval: u32, abi_control: u32 },
     /// Guest WAIT_REG_MEM on memory: wait until `function(memory & mask, reference)` holds.
-    Wait { bits64: bool, function: u32, pfp: bool, address: u64, reference: u64, mask: u64, poll: u32 },
+    Wait { bits64: bool, function: u32, pfp: bool, address: u64, reference: u64, mask: u64, poll: u32, abi_control: u32 },
     /// Guest COND_WRITE: write `value` to `address` when `function(memory at poll & mask,
     /// reference)` holds.
     CondWrite { function: u32, poll: u64, reference: u32, mask: u32, address: u64, value: u32 },
     /// Guest MEM_SEMAPHORE: signal (`set_one`: write 1, else increment) or wait and decrement.
-    Semaphore { address: u64, signal: bool, set_one: bool },
+    Semaphore { address: u64, signal: bool, set_one: bool, abi_control: u32 },
     /// The prefetch parser waits for the micro engine (`sceAgcDcbStallCommandBufferParser`).
     SyncParser,
     /// Continue in the commands at `target` (`chain`), or call them and come back.
-    Jump { target: u64, dwords: u32, chain: bool },
+    Jump { target: u64, dwords: u32, chain: bool, abi_control: u32 },
     /// Skip the next `dwords` dwords when the 32-bit value at `address` is 0.
     CondExec { address: u64, dwords: u32 },
     IndexBase(u64),
@@ -166,7 +168,7 @@ pub enum Op<'a> {
     /// Guest SET_PREDICATION: `operation` (0 clears the predicate), the guest's condition and
     /// wait bits, and the predicate's memory.
     Predication { operation: u32, condition: bool, wait: bool, address: u64 },
-    /// A draw with the guest state as the recording has it (D12 point 3).
+    /// A draw packet, using the queue's state already on the GPU.
     Draw { draw: Draw, modifier: DrawModifier },
     /// A compute dispatch of `groups` thread groups; `modifier` is the guest
     /// DISPATCH_INITIATOR (`sceAgcCbDispatch`).
@@ -177,7 +179,7 @@ pub enum Op<'a> {
     DispatchIndirect { address: u64, offset: u32, modifier: u32 },
 }
 
-/// The footprint class of a draw (one per draw function, D14).
+/// The footprint class of a draw (one per draw function).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum DrawKind {
     Indexed,
@@ -199,7 +201,7 @@ impl Draw {
     }
 }
 
-/// What an op's footprint depends on (D14): the parameters of its `*GetSize` function, or of
+/// What an op's footprint depends on: the parameters of its `*GetSize` function, or of
 /// the call itself for functions without one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Kind {
@@ -213,6 +215,7 @@ pub enum Kind {
     Flip,
     WaitFlipDone,
     ResetQueue,
+    ContextState { dwords: u32 },
     Rewind,
     Acquire,
     Release,
@@ -235,7 +238,7 @@ pub enum Kind {
     Predication,
     Draw(DrawKind),
     Dispatch,
-    DispatchIndirect,
+    DispatchIndirect { compute: bool },
 }
 
 impl Op<'_> {
@@ -245,11 +248,12 @@ impl Op<'_> {
             Self::SetRegisters { bank, count, .. } => Kind::SetRegisters { bank, count },
             Self::SetRegisterPairs { bank, pairs } => Kind::SetRegisterPairs { bank, count: pairs.len() as u32 },
             Self::SetRegistersIndirect { bank, .. } => Kind::SetRegistersIndirect { bank },
-            Self::Marker { text } => Kind::Marker { text: text.map(|text| text.len() as u32) },
+            Self::Marker { text, .. } => Kind::Marker { text: text.map(|text| text.len() as u32) },
             Self::LodStats { .. } => Kind::LodStats,
             Self::Notice(Notice::Flip { .. }) => Kind::Flip,
             Self::Notice(Notice::WaitFlipDone { .. }) => Kind::WaitFlipDone,
             Self::Notice(Notice::ResetQueue { .. }) => Kind::ResetQueue,
+            Self::Notice(Notice::ContextState { dwords, .. }) => Kind::ContextState { dwords },
             Self::Notice(Notice::Rewind { .. }) => Kind::Rewind,
             Self::Acquire { .. } => Kind::Acquire,
             Self::Release { .. } => Kind::Release,
@@ -272,12 +276,12 @@ impl Op<'_> {
             Self::Predication { .. } => Kind::Predication,
             Self::Draw { draw, .. } => Kind::Draw(draw.kind()),
             Self::Dispatch { .. } => Kind::Dispatch,
-            Self::DispatchIndirect { .. } => Kind::DispatchIndirect,
+            Self::DispatchIndirect { address, .. } => Kind::DispatchIndirect { compute: address != 0 },
         }
     }
 }
 
-/// A change to a recorded command (`sceAgc*Patch*`, D5, D14), in the guest's terms; the
+/// A change to a recorded command (`sceAgc*Patch*`), in the guest's terms; the
 /// footprint is where the Agc function that recorded the command returned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Patch {
@@ -291,6 +295,9 @@ pub enum Patch {
     DmaDestination(u64),
     DmaSource(u64),
     JumpTarget { target: u64, dwords: u32 },
+    /// A jump's new target and the cache policy the CP fetches it with
+    /// (`sceAgcJumpPatchSetTarget_0300`).
+    JumpTargetPolicy { target: u64, dwords: u32, policy: u32 },
     ReleaseAddress(u64),
     ReleaseData(u64),
     /// Guest RELEASE_MEM_OP cache actions (bits 12 to 23).
@@ -307,7 +314,7 @@ pub enum Patch {
     /// The guest destination select; `compute` for the async encoding.
     WriteDataDestination { dst: u32, compute: bool },
     /// The cache policy of a WRITE_DATA, which the host does not take: only checked.
-    WriteDataCachePolicy,
+    WriteDataCachePolicy(u32),
     /// Guest ACQUIRE_MEM engine: 0 the prefetch parser, 1 the micro engine.
     AcquireEngine(u32),
     /// The command becomes one that does nothing (`sceAgcSetNop`).
@@ -319,82 +326,52 @@ pub enum Patch {
 /// PIXEL_PIPE_STAT_DUMP: the guest event of an occlusion dump.
 pub const EVENT_PIXEL_PIPE_STAT_DUMP: u32 = 0x39;
 
-/// A target GPU: AMD today, and NVIDIA, Mali or Adreno as other implementations of this trait
-/// (D13). Nothing outside the target names its host types.
+/// A shader object `sceAgcCreateShader` or `sceAgcFuseShaderHalves` made: the target may
+/// translate its program now and put host values into its registers, which the title then writes
+/// as they are.
+pub struct ShaderObject<'a> {
+    /// `ShaderBinaryType`: 0 CS, 1 PS, 2 GS, 3 HS (whole programs; halves are fused first).
+    pub kind: u8,
+    /// Original ABI-declared immutable shader blob, including embedded constants and trailer.
+    pub code_address: u64,
+    pub code_bytes: u32,
+    /// The constant byte count already contained in `code_bytes`.
+    pub embedded_constant_bytes: u32,
+    pub sh: &'a mut [crate::agc::ShaderRegister],
+    /// Where the title keeps the object's SH registers, which `sh` is published to: a target
+    /// that translates the program again later writes the new values there.
+    pub sh_address: u64,
+    pub cx: &'a mut [crate::agc::ShaderRegister],
+    /// The specials' guest-layout GE_CNTL, which `sceAgcCreatePrimState` copies.
+    /// Host-only geometry controls are added when the guest value is recorded as PM4.
+    pub ge_cntl: Option<&'a mut crate::agc::ShaderRegister>,
+    /// The specials' VGT_SHADER_STAGES_EN value, 0 without specials.
+    pub stages: u32,
+    /// The specials' DISPATCH_INITIATOR bits.
+    pub dispatch_modifier: u32,
+    pub scratch_bytes_per_lane: u32,
+}
+
+/// A GPU target that owns device startup and shader-object translation.
 pub trait Target: Send + Sync {
+    /// Translates a new shader object's program; the default leaves it as it is.
+    fn shader_created(&self, shader: ShaderObject<'_>) -> Result<()> {
+        let _ = shader;
+        Ok(())
+    }
+
+    /// A function shader object was made (`ShaderType::kFs`): `code_bytes` of code at
+    /// `code_address` that other programs call through a pointer the title hands them when
+    /// they run.
+    fn function_created(&self, code_address: u64, code_bytes: u32) -> Result<()> {
+        let _ = (code_address, code_bytes);
+        Ok(())
+    }
+
     /// Opens the GPU this target records for, on the device thread: what runs the title's
     /// submissions.
     fn open(&self, flips: std::sync::Arc<crate::agc::driver::flips::Flips>, arena: std::sync::Arc<crate::agc::driver::anyps5::Anyps5>) -> Result<Box<dyn crate::agc::driver::device::Engine>> {
         let _ = (flips, arena);
         Err(crate::Error::unsupported("this build has no GPU backend for the target"))
     }
-
-    /// Dwords of the recorded command at `packet`, `None` when it does not start one
-    /// (`sceAgcGetPacketSize`).
-    ///
-    /// # Safety
-    /// `packet` points to memory the title recorded commands in.
-    unsafe fn command_dwords(&self, packet: *const u32) -> Option<u32> {
-        let _ = packet;
-        None
-    }
-
-    /// Writes one command outside any recording (`sceAgcDriver*WritePacket`, which take a raw
-    /// pointer): `out` is exactly its footprint.
-    fn write(&self, op: &Op<'_>, out: &mut [u32]) -> Result<()> {
-        let address = out.as_mut_ptr() as u64;
-        self.record().encode(Queue::Any, op, out, address)
-    }
-
-    /// Dwords an op of `kind` takes in a command buffer (D14).
-    fn footprint(&self, kind: Kind) -> Result<u32>;
-
-    /// The target as itself, for the driver of its GPU (`agc::driver`).
-    /// Applies `patch` to the command recorded at `footprint`.
-    ///
-    /// # Safety
-    /// `footprint` is where an Agc function of this target returned, in a live buffer.
-    unsafe fn patch(&self, footprint: *mut u32, patch: Patch) -> Result<()> {
-        let _ = (footprint, patch);
-        Err(crate::Error::unsupported("this target patches no commands"))
-    }
-
-    /// Puts the work of the commands in `[start, end)` under the predicate, or takes it out
-    /// (`sceAgcSetRangePredication`).
-    ///
-    /// # Safety
-    /// The range holds whole commands this target recorded, in a live buffer.
-    unsafe fn predicate_range(&self, start: *mut u32, end: *const u32, predicate: bool) -> Result<()> {
-        let _ = (start, end, predicate);
-        Err(crate::Error::unsupported("this target predicates no commands"))
-    }
-
-    /// The state of a command buffer recorded from its start.
-    fn record(&self) -> Box<dyn Recorder>;
-
-    /// Fills `out` with commands that do nothing (a footprint whose encoding failed).
-    fn fill(&self, out: &mut [u32]);
-}
-
-/// A target's state for one command buffer.
-pub trait Recorder: Send {
-    /// Writes `op` into `out`, which is exactly its footprint and lies at GPU address
-    /// `address`, for a function of the `queue` family.
-    fn encode(&mut self, queue: Queue, op: &Op<'_>, out: &mut [u32], address: u64) -> Result<()>;
-
-    /// Writes `op` at `address` inside the commands this recorder wrote, for a function that
-    /// writes one command by itself (`sceAgcDriver*WritePacket`): the command takes part in what
-    /// the recording notes for submission, but its position does not move the recording's.
-    fn encode_in_place(&mut self, op: &Op<'_>, out: &mut [u32], address: u64) -> Result<()> {
-        self.encode(Queue::Any, op, out, address)
-    }
-
-    /// The memory the buffer's commands currently go into, before each command: a label inside
-    /// it is the buffer's own (`Core::gpuSyncEvent` places temporary labels in the command stream).
-    fn set_bounds(&mut self, _bottom: u64, _top: u64) {}
-
-    /// The title is submitting these commands to a queue of the `queue` family: what they leave
-    /// in the queue's registers is what the next recording for that queue starts from (the
-    /// hardware keeps it between submissions).
-    fn submitted(&mut self, _queue: Queue) {}
 }
