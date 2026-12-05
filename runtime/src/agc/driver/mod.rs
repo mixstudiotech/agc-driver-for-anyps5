@@ -22,6 +22,10 @@ use present::HostHdr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+thread_local! {
+    static SHUTDOWN_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// What the title told the driver about tessellation: the ring the geometry engine reads the
 /// factors from (`sceAgcDriverSetTFRing`) and the off-chip ring's VGT_HS_OFFCHIP_PARAM
 /// (`sceAgcDriverSetHsOffchipParam`). On the PS5 the kernel programs the GPU with them; a
@@ -104,6 +108,17 @@ pub struct Driver {
 }
 
 impl Driver {
+    /// A cancelled guest submission during process exit has no error to return to the title.
+    /// libc's C++ entry points wait for process termination here. Park in Rust instead of
+    /// calling its throwing AwaitExit export across an FFI boundary. Never park the drain thread.
+    pub(super) fn await_cancelled_submission(&self, failure: &Failure) {
+        if failure.code != result::SHUTDOWN { return; }
+        let exiting = self.started().is_some_and(|host| host.arena.exit_started());
+        if exiting && !SHUTDOWN_THREAD.with(|thread| thread.get()) {
+            loop { std::thread::park(); }
+        }
+    }
+
     fn new() -> Self {
         Self {
             flips: Arc::default(),
@@ -194,6 +209,7 @@ impl Driver {
 
     /// Stops device work. VideoOut unregisters its outputs after its presenter has stopped.
     pub fn shutdown(&self) {
+        SHUTDOWN_THREAD.with(|thread| thread.set(true));
         let Some(host) = self.started() else {
             return;
         };
@@ -205,3 +221,4 @@ impl Driver {
         self.flips.shutdown();
     }
 }
+

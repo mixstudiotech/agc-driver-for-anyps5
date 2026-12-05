@@ -16,12 +16,16 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 pub const MAGIC: &[u8; 8] = b"AGCFRAME";
-/// 3 adds what each program was translated from (`Index::translations`); 2 is still read.
-pub const VERSION: u32 = 3;
+/// 4 adds the GPU-read-only proof of captured literals; versions 2 and 3 are still read.
+pub const VERSION: u32 = 4;
 /// The page of a region's bitmap.
 pub const PAGE: usize = 4096;
 /// Where a file's regions start: past the magic, the version and the index offset.
 pub const DATA_START: u64 = 20;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/gpu/agc/snapshot_file.rs"]
+mod tests;
 
 /// A hardware queue, as the backend names it.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -241,10 +245,11 @@ impl Out {
         });
         self.optional(record.second_half);
         self.optional(record.link_cell.map(u64::from));
-        self.optional(record.inline_data.map(|(guest, _, _)| guest));
-        let (_, host, bytes) = record.inline_data.unwrap_or_default();
-        self.u64(host);
-        self.u32(bytes);
+        self.optional(record.inline_data.map(|data| data.guest_address));
+        let data = record.inline_data.unwrap_or_default();
+        self.u64(data.host_address);
+        self.u32(data.bytes);
+        self.u8(u8::from(data.read_only));
     }
     fn targets(&mut self, targets: &TranslationTargets) {
         self.u8(TargetIsa::ALL.iter().position(|&isa| isa == targets.isa).expect("a target ISA") as u8);
@@ -339,7 +344,7 @@ impl In<'_> {
             scratch_bytes_per_lane: self.u32()?,
         })
     }
-    fn record(&mut self) -> io::Result<TranslationRecord> {
+    fn record(&mut self, version: u32) -> io::Result<TranslationRecord> {
         let host_address = self.u64()?;
         let request = self.request()?;
         let (dwords, stub) = (self.u32()?, self.u8()? != 0);
@@ -348,7 +353,9 @@ impl In<'_> {
         let link_cell = self.optional()?.map(|offset| offset as u32);
         let inline_guest = self.optional()?;
         let (inline_host, inline_bytes) = (self.u64()?, self.u32()?);
-        Ok(TranslationRecord { host_address, request, dwords, stub, regions, second_half, link_cell, inline_data: inline_guest.map(|guest| (guest, inline_host, inline_bytes)) })
+        let read_only = version >= 4 && self.u8()? != 0;
+        Ok(TranslationRecord { host_address, request, dwords, stub, regions, second_half, link_cell,
+            inline_data: inline_guest.map(|guest_address| shader::InlineData { guest_address, host_address: inline_host, bytes: inline_bytes, read_only }) })
     }
     fn targets(&mut self) -> io::Result<TranslationTargets> {
         let isa = *TargetIsa::ALL.get(usize::from(self.u8()?)).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "target ISA"))?;
@@ -511,7 +518,7 @@ impl Index {
         }
         if version >= 3 {
             for _ in 0..input.count()? {
-                index.translations.push(input.record()?);
+                index.translations.push(input.record(version)?);
             }
             index.translation_targets = if input.u8()? != 0 { Some(input.targets()?) } else { None };
             for _ in 0..input.count()? {

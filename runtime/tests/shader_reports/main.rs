@@ -2,6 +2,22 @@ use shader::ir::{DescriptorSource, ResourceKind};
 use shader::{CompileOptions, Compiler, ShaderArtifact, ShaderInterface, ShaderStage, TargetIsa};
 
 mod converted;
+
+#[test]
+fn guest_address_alias_does_not_rewrite_host_report_memory() {
+    let target = TargetIsa::Gfx115;
+    let compiler = Compiler::new(target);
+    for wave in [32, 64] {
+        let options = CompileOptions::new(target, ShaderStage::Compute, wave);
+        let interface = ShaderInterface { guest_pgm_rsrc2: Some(3 << 1),
+            descriptor_lut: Some(0x200_0000_0000), image_reports: Some(0x200_0010_0000),
+            ..Default::default() };
+        let original = compiler.compile_with_interface(&FOUND, options, &interface).unwrap();
+        let aliased = compiler.compile_with_interface(&FOUND, options,
+            &ShaderInterface { low_address_alias: Some((2, 0x300)), ..interface }).unwrap();
+        assert_eq!(original.code, aliased.code, "report addresses and live expansion registers are host-owned");
+    }
+}
 #[cfg(all(windows, feature = "wddm"))]
 mod gpu;
 

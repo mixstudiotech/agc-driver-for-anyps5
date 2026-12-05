@@ -36,6 +36,9 @@ enum Layout {
     FloatClamp,
     /// 5_9_9_9: three 9-bit mantissas sharing a 5-bit exponent.
     SharedExponent,
+    /// Native 10/10/10/2 storage: RGB have four exponent and six mantissa bits.
+    /// Layout copies preserve the bits; CPU clear-color packing is not implemented.
+    Float6e4,
     Block(Block),
 }
 
@@ -117,6 +120,7 @@ impl TexelFormat {
             128 => Self::packed(&[8], Srgb),
             129 => Self::packed(&[8, 8], Srgb),
             130 => Self::packed(&[8; 4], Srgb),
+            131 => Self { layout: Layout::Float6e4, ..Self::packed(&[10, 10, 10, 2], Float) },
             132 => Self {
                 layout: Layout::SharedExponent,
                 ..Self::packed(&[9, 9, 9], Float)
@@ -153,7 +157,6 @@ impl TexelFormat {
             _ => {
                 let kind = match format {
                     0 => "INVALID",
-                    131 => "6E4_FLOAT",
                     138 | 139 => "1-bit",
                     147..=154 => "subsampled GB_GR/BG_RG",
                     156..=168 => "FMASK",
@@ -294,6 +297,7 @@ impl TexelFormat {
             Layout::SharedExponent => u128::from(f32_to_rgb9e5(
                 [rgba[0], rgba[1], rgba[2]].map(f32::from_bits),
             )),
+            Layout::Float6e4 => return Err(Error::unsupported("CPU packing of 6E4_FLOAT clear colors is not supported")),
             Layout::Block(block) => {
                 return Err(Error::unsupported(format!(
                     "encoding block-compressed {block:?} texels is not supported"

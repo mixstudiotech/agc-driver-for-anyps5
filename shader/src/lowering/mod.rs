@@ -1,4 +1,5 @@
 pub mod apertures;
+mod address_alias;
 pub(crate) mod bvh;
 mod bvh8;
 mod bvh_stack;
@@ -325,6 +326,7 @@ pub struct Lowerer {
     precision: PrecisionMode,
     guest_code_address: Option<u64>,
     inline_data: Option<crate::InlineData>,
+    low_address_alias: Option<(u32, u32)>,
     descriptor_lut: Option<u64>,
     preconvert_user_descriptors: bool,
     native_dcc: bool,
@@ -389,6 +391,7 @@ pub(crate) struct Ctx<'r> {
     /// Where the program's words, linked regions included, lie in guest memory.
     pub layout: &'r CodeLayout,
     pub inline_data: Option<crate::InlineData>,
+    pub low_address_alias: Option<(u32, u32)>,
     pub descriptor_uses: &'r [crate::ir::DescriptorUse],
     pub flow: &'r ComputedFlow,
     /// First of the [`DISPATCH_SGPRS`] SGPRs, when the program has dynamic jumps.
@@ -466,6 +469,7 @@ impl Lowerer {
             precision,
             guest_code_address: None,
             inline_data: None,
+            low_address_alias: None,
             descriptor_lut: None,
             preconvert_user_descriptors: false,
             native_dcc: false,
@@ -490,6 +494,11 @@ impl Lowerer {
 
     pub fn with_inline_data(mut self, data: Option<crate::InlineData>) -> Self {
         self.inline_data = data;
+        self
+    }
+
+    pub fn with_low_address_alias(mut self, alias: Option<(u32, u32)>) -> Self {
+        self.low_address_alias = alias;
         self
     }
 
@@ -994,14 +1003,17 @@ impl Lowerer {
             waits,
             mode,
             guest_base: shared.layout.base,
+            low_address_alias: self.low_address_alias,
             layout: shared.layout,
             // The runtime supplies immutable shader bytes. A shader that can write buffers
             // or raw pointers has not established that contract for its own memory accesses;
             // do not turn read-after-write into a read of the earlier copy.
-            inline_data: self.inline_data.filter(|_| !ir.metadata.descriptor_uses.iter()
+            inline_data: self.inline_data.filter(|data| data.read_only || !(ir.metadata.descriptor_uses.iter()
                 .chain(&ir.metadata.pointer_uses).any(|used|
                     used.access == crate::ir::DescriptorAccess::Written
-                    && matches!(used.kind, ResourceKind::BufferDescriptor | ResourceKind::ScalarMemoryPair))),
+                    && matches!(used.kind, ResourceKind::BufferDescriptor | ResourceKind::ScalarMemoryPair))
+                || ir.instructions.iter().any(|inst| matches!(inst.fields, Fields::Flat(flat)
+                    if flat.segment != FlatSegment::Scratch && matches!(flat.kind, MemKind::Store | MemKind::Atomic))))),
             descriptor_uses: &ir.metadata.descriptor_uses,
             flow: &ir.flow,
             dispatch: shared.dispatch,
@@ -1407,7 +1419,22 @@ impl Ctx<'_> {
     /// ([`spill`]). Expansions lower the instructions they derive with [`Self::lower`], which
     /// leaves the spilled blocks in place until the guest instruction is done.
     fn lower_guest(&mut self, inst: &Instruction) -> Result<(), CompileError> {
-        self.lower(inst)?;
+        let alias = match inst.fields {
+            Fields::Flat(flat) if self.low_address_alias.is_some() && flat.segment == FlatSegment::Global && flat.uses_vaddr && !flat.lds
+                && flat.saddr.is_none_or(|base| matches!(base, Operand::Null | Operand::Sgpr(_))) => {
+                memops::flat(inst.opcode).and_then(|info| match info.translate(self.target) {
+                    Xlat::Op(opcode) => Some((flat, opcode)),
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        match alias {
+            // Expansions also emit GLOBAL operations through transient registers. They are
+            // already host addresses, and must never recursively borrow those registers.
+            Some((flat, opcode)) => self.alias_global(inst, flat, opcode)?,
+            None => self.lower(inst)?,
+        }
         self.restore_spills(inst)
     }
 

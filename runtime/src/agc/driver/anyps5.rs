@@ -37,6 +37,8 @@ pub trait GuestArena: Send + Sync {
     /// The registered GPU-visible pieces of a range: stores at most `pieces.len()` and returns how
     /// many there are.
     fn gpu_visible(&self, address: u64, bytes: u64, pieces: &mut [GuestRange]) -> usize;
+    /// The protection run containing `address`, including the console's GPU permission bits.
+    fn memory_protection(&self, _address: u64) -> Option<(u64, u64, u32)> { None }
     /// The direct-memory types in the range, in address order. Returns the total run count.
     fn memory_types(&self, _address: u64, _bytes: u64, _runs: &mut [GuestMemoryType]) -> usize { 0 }
     /// Whether the range can share physical pages with another guest VA.
@@ -111,6 +113,8 @@ type ImportSharedBacking = unsafe extern "C" fn(address: usize, bytes: usize, fi
 #[cfg(all(feature = "libdrm-amdgpu", target_os = "linux"))]
 type SharedBackingRuns = unsafe extern "C" fn(address: usize, bytes: usize, file: *mut std::ffi::c_int, runs: *mut SharedBackingRun, capacity: usize, count: *mut usize) -> bool;
 type GpuVisible = unsafe extern "C" fn(address: usize, bytes: usize, pieces: *mut GuestRange, capacity: usize) -> usize;
+type QueryMemoryProtection = unsafe extern "sysv64" fn(address: usize, start: *mut usize, end: *mut usize, protection: *mut u32) -> i32;
+type ExitStarted = unsafe extern "C" fn() -> bool;
 type ForgetImport = unsafe extern "C" fn(address: usize, bytes: usize);
 type Generation = unsafe extern "C" fn() -> u64;
 #[cfg(not(all(feature = "libdrm-amdgpu", target_os = "linux")))]
@@ -166,6 +170,8 @@ pub struct Anyps5 {
     #[cfg(all(feature = "libdrm-amdgpu", target_os = "linux"))]
     shared_backing_runs: SharedBackingRuns,
     gpu_visible: GpuVisible,
+    query_memory_protection: Option<QueryMemoryProtection>,
+    exit_started: Option<ExitStarted>,
     forget_import: ForgetImport,
     generation: Generation,
     gpu_generation: Generation,
@@ -193,6 +199,11 @@ pub struct Anyps5 {
 }
 
 impl Anyps5 {
+    pub fn exit_started(&self) -> bool {
+        // SAFETY: this optional host export only reads libc's monotonic exit flag.
+        self.exit_started.is_some_and(|read| unsafe { read() })
+    }
+
     /// Finds every function in the loaded modules; names the ones missing.
     #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
     pub fn resolve() -> crate::Result<Self> {
@@ -241,6 +252,8 @@ impl Anyps5 {
             return Err(crate::Error::unsupported(format!("libSceAgcDriver: AnyPS5 exports none of {}", missing.join(", "))));
         }
         let gpu_generation = modules.find("GuestAllocationsGpuGeneration_nid_no_patch");
+        let query_memory_protection = modules.find("sceKernelQueryMemoryProtection_nid_postfix");
+        let exit_started = modules.find("LibcExitStarted_nid_no_patch");
         let gpu_generation = if gpu_generation.is_null() { pointers[2] } else { gpu_generation };
         let memory_types = modules.find("KernelGuestMemoryTypes_nid_no_patch");
         let set_gpu_rinse = modules.find("KernelSetGpuRinse_nid_no_patch");
@@ -275,6 +288,12 @@ impl Anyps5 {
                 #[cfg(all(feature = "libdrm-amdgpu", target_os = "linux"))]
                 shared_backing_runs: std::mem::transmute::<*const c_void, SharedBackingRuns>(platform[1]),
                 gpu_visible: std::mem::transmute::<*const c_void, GpuVisible>(pointers[0]),
+                query_memory_protection: (!query_memory_protection.is_null()).then(|| {
+                    std::mem::transmute::<*const c_void, QueryMemoryProtection>(query_memory_protection)
+                }),
+                exit_started: (!exit_started.is_null()).then(|| {
+                    std::mem::transmute::<*const c_void, ExitStarted>(exit_started)
+                }),
                 forget_import: std::mem::transmute::<*const c_void, ForgetImport>(pointers[1]),
                 generation: std::mem::transmute::<*const c_void, Generation>(pointers[2]),
                 gpu_generation: std::mem::transmute::<*const c_void, Generation>(gpu_generation),
@@ -402,6 +421,15 @@ impl GuestArena for Anyps5 {
     fn gpu_visible(&self, address: u64, bytes: u64, pieces: &mut [GuestRange]) -> usize {
         // SAFETY: `pieces` has room for its length.
         unsafe { (self.gpu_visible)(address as usize, bytes as usize, pieces.as_mut_ptr(), pieces.len()) }
+    }
+
+    fn memory_protection(&self, address: u64) -> Option<(u64, u64, u32)> {
+        let query = self.query_memory_protection?;
+        let (mut start, mut end, mut protection) = (0, 0, 0);
+        // SAFETY: the kernel export uses the guest's SysV ABI; these outputs live through it.
+        let result = unsafe { query(address as usize, &mut start, &mut end, &mut protection) };
+        (result == 0 && start as u64 <= address && end as u64 > address)
+            .then_some((start as u64, end as u64, protection))
     }
 
     fn memory_types(&self, address: u64, bytes: u64, runs: &mut [GuestMemoryType]) -> usize {

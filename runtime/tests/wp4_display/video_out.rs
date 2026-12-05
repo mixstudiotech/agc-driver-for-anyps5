@@ -6,7 +6,7 @@ use agcdrv::agc::driver::interface::{
     DisplayBuffer, Error, FlipInfo, FlipRequest, RenderingWait, VideoOutput, result,
 };
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, Thread};
@@ -34,6 +34,7 @@ impl TestVideoOut {
         let state = Arc::new(Callbacks {
             ready,
             present_immediately,
+            stopping: AtomicBool::new(false),
             reuse: std::array::from_fn(|_| Reuse::default()),
         });
         // The table owns one reference, returned by release_output.
@@ -74,12 +75,26 @@ impl TestVideoOut {
             .get(delivery.info.index as usize)
             .is_some_and(|reuse| reuse.complete(delivery.ticket))
     }
+
+    pub fn stop_rendering_waits(&self) {
+        for reuse in &self.state.reuse {
+            reuse.failure.store(result::SHUTDOWN, Ordering::Release);
+            if let Some(waiter) = reuse.waiter.get() {
+                waiter.unpark();
+            }
+        }
+    }
+
+    pub fn stop_reservations(&self) {
+        self.state.stopping.store(true, Ordering::Release);
+    }
 }
 
 /// Each reservation takes one bit. A captured wait includes all tickets issued so far and stays
 /// pending until all of those bits clear. The latency test issues 50 tickets per buffer.
 #[derive(Default)]
 struct Reuse {
+    failure: AtomicI32,
     issued: AtomicU64,
     pending: AtomicU64,
     waiter: OnceLock<Thread>,
@@ -147,6 +162,7 @@ struct CapturedWait {
 struct Callbacks {
     ready: Sender<Delivery>,
     present_immediately: bool,
+    stopping: AtomicBool,
     reuse: [Reuse; BUFFERS],
 }
 
@@ -160,6 +176,9 @@ impl Callbacks {
     ) -> i32 {
         // SAFETY: the registered table and its input/output parameters live through the call.
         let output = unsafe { &*this.cast::<Self>() };
+        if output.stopping.load(Ordering::Acquire) {
+            return result::SHUTDOWN;
+        }
         let info = unsafe { *info };
         let (reuse, ticket) = match output.reuse.get(info.index as usize) {
             Some(reuse) => match reuse.reserve() {
@@ -235,7 +254,12 @@ impl Callbacks {
     ) -> i32 {
         // SAFETY: wait and its output stay live until release_wait.
         let wait = unsafe { &*wait.cast::<CapturedWait>() };
-        i32::from(unsafe { &*wait.reuse }.wait_for(wait.through, milliseconds))
+        let reuse = unsafe { &*wait.reuse };
+        let failure = reuse.failure.load(Ordering::Acquire);
+        if failure != result::OK {
+            return failure;
+        }
+        i32::from(reuse.wait_for(wait.through, milliseconds))
     }
 
     unsafe extern "C" fn release_wait(wait: *mut RenderingWait) {

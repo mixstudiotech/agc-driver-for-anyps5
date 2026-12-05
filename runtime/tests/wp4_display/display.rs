@@ -178,6 +178,72 @@ fn delayed_read_repeated_flip_and_special_buffers() -> Outcome<()> {
 }
 
 #[test]
+fn rendering_wait_shutdown_releases_all_delivered_buffers() -> Outcome<()> {
+    check_rendering_wait_shutdown(false)
+}
+
+#[test]
+fn shutdown_reservations_cancel_later_gpu_flips() -> Outcome<()> {
+    check_rendering_wait_shutdown(true)
+}
+
+fn check_rendering_wait_shutdown(reject_flips: bool) -> Outcome<()> {
+    let mut backing = vec![0u64; DisplaySlots::BYTES / 8];
+    let cpu = backing.as_mut_ptr().cast::<u8>();
+    let slots = unsafe { DisplaySlots::new(cpu) };
+    let flips = Arc::new(Flips::default());
+    let output = TestVideoOut::register(&flips, false)?;
+    let service = DisplayService::start(slots, flips)?;
+    for buffer in 0..BUFFERS as u32 {
+        let slot = DisplaySlots::index(OUTPUT, buffer);
+        unsafe {
+            let base = cpu.add(slot * DisplaySlot::BYTES as usize);
+            AtomicU64::from_ptr(base.add(DisplaySlot::STATE as usize).cast())
+                .store(u64::from(DisplaySlot::BUSY), Release);
+            AtomicU64::from_ptr(base.add(DisplaySlot::TIMESTAMP as usize).cast())
+                .store(u64::from(buffer) + 1, Release);
+        }
+        service.wake();
+        output.next()?;
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    while (0..BUFFERS as u32).any(|buffer| {
+        slots.rendering_wait_value(DisplaySlots::index(OUTPUT, buffer)) != Some(1u64 << 32)
+    }) {
+        assert!(Instant::now() < deadline, "display reads were not installed");
+        thread::yield_now();
+    }
+    output.stop_rendering_waits();
+    if reject_flips {
+        output.stop_reservations();
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    while (0..BUFFERS as u32).any(|buffer| slots.busy(DisplaySlots::index(OUTPUT, buffer))) {
+        assert!(Instant::now() < deadline, "shutdown left a delivered display reader blocking the GPU");
+        thread::yield_now();
+    }
+    for sequence in 3..6 {
+        let slot = DisplaySlots::index(OUTPUT, 0);
+        unsafe {
+            let base = cpu.add(slot * DisplaySlot::BYTES as usize);
+            AtomicU64::from_ptr(base.add(DisplaySlot::STATE as usize).cast())
+                .store(u64::from(DisplaySlot::BUSY), Release);
+            if sequence != 5 {
+                AtomicU64::from_ptr(base.add(DisplaySlot::TIMESTAMP as usize).cast())
+                    .store(sequence, Release);
+            }
+        }
+        service.wake();
+        let deadline = Instant::now() + TIMEOUT;
+        while slots.busy(slot) {
+            assert!(Instant::now() < deadline, "shutdown left a later GPU flip blocking the queue");
+            thread::yield_now();
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn shutdown_unblocks_flips_that_reach_the_gpu_during_drain() -> Outcome<()> {
     let mut backing = vec![0u64; DisplaySlots::BYTES / 8];
     let cpu = backing.as_mut_ptr();

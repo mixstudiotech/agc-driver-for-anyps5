@@ -172,11 +172,15 @@ impl PrecisionMode {
 
 /// An immutable copy of exactly captured guest shader bytes. Only proven PC-relative,
 /// read-only memory operands entirely contained in this range may use the copy.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct InlineData {
     pub guest_address: u64,
     pub host_address: u64,
     pub bytes: u32,
+    /// The original shader binary cannot be written by the GPU. CPU-writable input is captured
+    /// at shader translation, as the other shader bytes are. This proof permits buffer writers
+    /// to read literals without turning a valid GPU read-after-write into a stale snapshot.
+    pub read_only: bool,
 }
 
 impl InlineData {
@@ -212,6 +216,10 @@ pub struct ShaderInterface {
     /// `s_getpc_b64`; without it, call and jump targets are numbered from zero.
     pub guest_code_address: Option<u64>,
     pub inline_data: Option<InlineData>,
+    /// GLOBAL effective addresses below `end` use `address + offset`. The tuple stores the
+    /// high DWORDs of `end` and `offset`, in units of 4 GiB. The runtime owns that alias; pointer values
+    /// themselves, and addresses at or above `end`, remain unchanged.
+    pub low_address_alias: Option<(u32, u32)>,
     /// Pixel shaders: guest SPI_PS_INPUT_ENA and SPI_PS_INPUT_ADDR. The hardware loads the
     /// inputs ENA enables into the VGPR slots ADDR lays out (sizes 2,2,2,3,2,2,2,1 then 1 each),
     /// the same on gfx10 and gfx11.
@@ -707,6 +715,7 @@ impl Compiler {
         lowering::Lowerer::new(options, self.precision)
             .with_guest_code_address(interface.guest_code_address)
             .with_inline_data(interface.inline_data)
+            .with_low_address_alias(interface.low_address_alias)
             .with_descriptor_conversion(
                 interface.descriptor_lut,
                 interface.preconvert_user_descriptors,

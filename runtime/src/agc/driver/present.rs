@@ -364,7 +364,6 @@ mod native_window {
             let mut slot = slot.borrow_mut();
             let attached = slot.as_mut().filter(|attached| attached.context == window.context && attached.window == window.native_window)
                 .ok_or_else(|| Failure::new(result::INVALID, "presentation came from a different window/thread"))?;
-            attached.serial += 1;
             if attached.headless { return Ok(true) }
             let _outside = super::progress::Outside;
             let image = frame.buffer.or(frame.plane).map_or((frame.width, frame.height), |buffer| (buffer.width, buffer.height));
@@ -436,6 +435,9 @@ mod native_window {
             if !shown {
                 return Ok(false);
             }
+            // Dumps count frames actually shown. Minimized windows and busy interchange
+            // slots must not consume the requested first-frame capture numbers.
+            attached.serial += 1;
             super::progress::presented();
             if let Some((directory, frames)) = &attached.dump {
                 if frames.contains(&attached.serial) {

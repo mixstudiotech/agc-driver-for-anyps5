@@ -1,5 +1,6 @@
 //! A queue's waiting stubs to the kernel as one batch (PLAN.html §9): the device thread never
-//! interprets the commands a stub chains to.
+//! executes the commands a stub chains to. Only a leading driver-owned display dependency is
+//! checked before admission, so its wait does not occupy the engine D3D12 needs to release it.
 use super::*;
 
 impl HostDevice {
@@ -14,6 +15,29 @@ impl HostDevice {
         const MAX_STUBS: usize = 60;
         #[cfg_attr(not(feature = "capture"), allow(unused_mut))]
         let mut stubs: Vec<Stub> = self.hosts[&queue].next_stubs().take(MAX_STUBS).collect();
+        if queue == Queue::Graphics {
+            let packets = HostPackets::new(self.consts);
+            let mut access = GuestAccess::new(self.arena.clone());
+            for (index, stub) in stubs.iter().enumerate() {
+                const WORDS: usize = 9;
+                if stub.dwords < WORDS as u32 || stub.address & 3 != 0
+                    || !access.accessible(stub.address, (WORDS * 4) as u64, false)
+                {
+                    continue;
+                }
+                // SAFETY: a submitted, readable and aligned command prefix, checked above.
+                let words = unsafe { std::slice::from_raw_parts(stub.address as *const u32, WORDS) };
+                if let Some(slot) = packets.leading_display_wait(words) {
+                    // A previous batch can still claim the slot at its EOP. Observe it only
+                    // after those batches retire, and never batch a later display wait with it.
+                    let admitted = if index != 0 { index }
+                        else if self.hosts[&queue].running() || self.display.rendering_wait_value(slot) != Some(0) { 0 }
+                        else { 1 };
+                    stubs.truncate(admitted);
+                    break;
+                }
+            }
+        }
         // A frame snapshot ends its batches at the title's flips, and lets nothing past the
         // flip that ended its frame.
         #[cfg(feature = "capture")]
@@ -39,6 +63,10 @@ impl HostDevice {
             }
         }
         let mut profile_sample = self.profile.as_ref().map(|profile| profile.begin_batch());
+        #[cfg(all(feature = "wddm", target_os = "windows"))]
+        if self.low_memory.synchronize(&mut self.queues.device, &*self.arena)? {
+            self.queues.residency.driver_memory_changed();
+        }
         let residents = self.queues.residency.prepare(&mut self.queues.device, crate::residency::Reach {
             ranges: &[],
             computed_addresses: true,
@@ -102,11 +130,14 @@ impl HostDevice {
             images.len(), images.iter().map(Vec::len).sum::<usize>(), preamble.len(),
         ));
 
-        let memory: Vec<_> = self
+        #[allow(unused_mut)]
+        let mut memory: Vec<_> = self
             .memory
             .iter()
             .chain([self.frame.report_buffer()])
             .collect();
+        #[cfg(all(feature = "wddm", target_os = "windows"))]
+        memory.extend(self.low_memory.buffers());
         let targets = self
             .queues
             .residency

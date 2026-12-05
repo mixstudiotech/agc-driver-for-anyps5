@@ -37,6 +37,46 @@ const PROTECTION_NO_ACCESS: u64 = 1 << 3;
 /// Device allocations are made in whole units of this size.
 const ALLOCATION_GRANULE: u64 = 64 << 10;
 
+/// A reserved address space for immutable low guest resources, outside the OS's GPU mappings.
+pub struct ReadOnlyWindow {
+    reservation: VaReservation,
+}
+
+impl ReadOnlyWindow {
+    pub fn open(device: &mut Device) -> Result<Self> {
+        Ok(Self { reservation: device.reserve_va(va::LOW_GUEST_OFFSET, va::GUEST_WINDOW_BASE)? })
+    }
+
+    /// The caller retains `buffer` as a resident target of every submission that can read it.
+    /// Remapping is allowed only after every previous GPU use has retired.
+    pub fn map(&self, device: &mut Device, guest: u64, bytes: u64, buffer: Option<&Buffer>) -> Result<()> {
+        let address = va::LOW_GUEST_OFFSET + guest;
+        if guest < va::GUEST_BASE || guest.checked_add(bytes).is_none_or(|end| end > va::GUEST_WINDOW_BASE)
+            || bytes == 0 || guest % GPU_PAGE_BYTES as u64 != 0 || bytes % GPU_PAGE_BYTES as u64 != 0
+            || !Rc::ptr_eq(&self.reservation.inner.session, &device.session)
+            || buffer.is_some_and(|buffer| bytes > buffer.size() as u64 || !Rc::ptr_eq(&buffer.allocation.session, &device.session))
+        {
+            return Err(Error::invalid("invalid low guest resource mapping"));
+        }
+        let mut map = D3DDDI_MAPGPUVIRTUALADDRESS {
+            hPagingQueue: device.session.paging,
+            BaseAddress: address,
+            hAllocation: buffer.map_or(0, |buffer| buffer.allocation.handle),
+            SizeInPages: bytes / GPU_PAGE_BYTES as u64,
+            ..Default::default()
+        };
+        // No WRITE bit: a GPU store to a read-only guest resource must fault.
+        map.Protection.Anonymous.Value = if buffer.is_some() { 0 } else { PROTECTION_NO_ACCESS };
+        Kmt::status(unsafe { D3DKMTMapGpuVirtualAddress(&mut map) }, "MapGpuVirtualAddress(low read-only guest)")?;
+        if map.VirtualAddress != address {
+            device.session.poison("low guest resource changed virtual address");
+            return Err(Error::new(ErrorKind::DeviceLost, "low guest resource changed virtual address"));
+        }
+        device.pending_paging = device.pending_paging.max(map.PagingFenceValue);
+        Ok(())
+    }
+}
+
 /// The reserved guest window and the guest ranges imported into it, by guest address.
 pub struct GuestWindow {
     reservation: VaReservation,

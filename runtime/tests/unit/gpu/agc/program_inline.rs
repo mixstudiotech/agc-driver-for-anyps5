@@ -35,7 +35,7 @@ fn uploads_the_declared_blob_including_constants_after_the_program() {
         shader::InlineData {
             guest_address: GUEST,
             host_address: HOST,
-            bytes: 752
+            bytes: 752, read_only: false
         }
     );
     assert_eq!(&storage[..188], source);

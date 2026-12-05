@@ -79,7 +79,7 @@ pub struct TranslationRecord {
     /// The offset in the link table of the cell the program was given.
     pub link_cell: Option<u32>,
     /// The program's inline data copy: guest address, host address and bytes.
-    pub inline_data: Option<(u64, u64, u32)>,
+    pub inline_data: Option<shader::InlineData>,
 }
 
 impl TranslationRecord {
@@ -103,7 +103,7 @@ impl TranslationRecord {
         let regions = self.regions.iter().map(|&(address, dwords)| Ok((address, read(address, dwords as usize).ok_or_else(|| missing(address))?))).collect::<Result<Vec<_>, String>>()?;
         let code = link::LinkedCode { regions, second_half: self.second_half };
         let mut interface = targets.interface(request);
-        interface.inline_data = self.inline_data.map(|(guest_address, host_address, bytes)| shader::InlineData { guest_address, host_address, bytes });
+        interface.inline_data = self.inline_data;
         interface.link_cell = self.link_cell.zip(targets.link_table).map(|(offset, table)| shader::link_requests::LinkCell { table, offset });
         adjust(&mut interface);
         let compiler = Compiler::new(targets.isa).with_precision(precision());
@@ -201,7 +201,7 @@ struct CacheKey {
     hull: bool,
     domain: bool,
     scratch_bytes_per_lane: u32,
-    inline_data: Option<(u64, u64, u32)>,
+    inline_data: Option<shader::InlineData>,
 }
 
 /// The fixed addresses every translation is built against.
@@ -227,6 +227,10 @@ impl TranslationTargets {
             guest_pgm_rsrc2: Some(request.guest_rsrc2),
             guest_code_address: (request.guest_address != 0).then_some(request.guest_address),
             descriptor_lut: Some(self.descriptor_lut),
+            low_address_alias: cfg!(all(feature = "wddm", target_os = "windows")).then_some((
+                (crate::backend::va::GUEST_WINDOW_BASE >> 32) as u32,
+                (crate::backend::va::LOW_GUEST_OFFSET >> 32) as u32,
+            )),
             ps_input_ena: pixel.map(|p| p.input_ena),
             ps_input_addr: pixel.map(|p| p.input_addr),
             ps_col_format: pixel.map(|p| p.col_format),
@@ -501,8 +505,12 @@ impl ProgramCache {
         let linked = link::link(&Compiler::new(self.targets.isa), &program, &request.link, &translator.functions, &mut translator.analyses, &mut |address| {
             Self::load_code(&*memory, loaded, address)
         });
-        let inline_data = if linked.stores == Some(false) && InlineCopies::needed(request.blob_address, request.blob_bytes, &linked.inline_buffers) {
+        // Unresolved calls can write too. Only a proven non-writer or a GPU-protected source
+        // binary may read an immutable copy in place of the title's original literal storage.
+        let inline_data = if (linked.stores == Some(false) || self.memory.read_only(request.blob_address, u64::from(request.blob_bytes)))
+            && InlineCopies::needed(request.blob_address, request.blob_bytes, &linked.inline_buffers) {
             Some(translator.inline_data.capture(&self.code, &*self.memory, request.blob_address, request.blob_bytes).map_err(|error| error.message)?)
+                .filter(|data| linked.stores == Some(false) || data.read_only)
         } else { None };
         self.place(translator, &words, request, &linked, inline_data)
     }
@@ -550,7 +558,7 @@ impl ProgramCache {
             hull: request.vertex_stage == VertexStage::LsHs,
             domain: request.es_input == EsInput::Domain,
             scratch_bytes_per_lane: request.scratch_bytes_per_lane,
-            inline_data: inline_data.map(|data| (data.guest_address, data.host_address, data.bytes)),
+            inline_data,
         };
         if let Some(program) = translator.cache.get(&key) {
             return Ok(program.clone());
@@ -645,7 +653,7 @@ impl ProgramCache {
                 regions: used.regions.iter().map(|(address, words)| (*address, words.len() as u32)).collect(),
                 second_half: used.second_half,
                 link_cell: interface.link_cell.map(|cell| cell.offset),
-                inline_data: interface.inline_data.map(|data| (data.guest_address, data.host_address, data.bytes)),
+                inline_data: interface.inline_data,
             });
         }
         translator.cache.insert(key, program.clone());

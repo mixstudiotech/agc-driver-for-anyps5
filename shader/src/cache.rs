@@ -115,10 +115,13 @@ impl CacheKey {
         h.write_u32(interface.lds_bytes);
         h.write_u32(interface.scratch_bytes_per_lane);
         h.write_u64(interface.guest_code_address.unwrap_or(ABSENT));
+        h.write_u64(optional(interface.low_address_alias.map(|alias| alias.0)));
+        h.write_u64(optional(interface.low_address_alias.map(|alias| alias.1)));
         if let Some(data) = interface.inline_data {
             h.write_u64(data.guest_address);
             h.write_u64(data.host_address);
             h.write_u32(data.bytes);
+            h.write_u32(u32::from(data.read_only));
         }
         h.write_u64(optional(interface.ps_input_ena));
         h.write_u64(optional(interface.ps_input_addr));
@@ -392,7 +395,7 @@ mod tests {
     fn immutable_inline_copies_keep_distinct_cached_programs() {
         let words = [0xbe83_03ff, 0x1000_5004, 0xb002_0090, 0xbe80_1f00,
             0x8000_ff00, 0x140, 0x8201_0180, 0xe03c_1000, 0x8000_0000, 0xbf81_0000];
-        let data = crate::InlineData { guest_address: 0x584100, host_address: 0x2_7000_0000, bytes: 0x400 };
+        let data = crate::InlineData { guest_address: 0x584100, host_address: 0x2_7000_0000, bytes: 0x400, read_only: false };
         let interface = ShaderInterface { guest_code_address: Some(data.guest_address),
             inline_data: Some(data), descriptor_lut: Some(0x7_0000_0000), ..ShaderInterface::default() };
         let compiler = Compiler::new(TargetIsa::Gfx115);
@@ -416,4 +419,5 @@ mod tests {
         assert!(matches!(err, CompileError::TargetMismatch { .. }));
         assert!(cache.is_empty());
     }
+
 }

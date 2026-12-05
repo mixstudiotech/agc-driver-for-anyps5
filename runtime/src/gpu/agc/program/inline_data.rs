@@ -24,6 +24,7 @@ impl InlineCopies {
             guest_address: address,
             host_address: address,
             bytes,
+            read_only: false,
         };
         reads.iter().any(|&words| {
             let base = u64::from(words[0]) | (u64::from(words[1] & 0xffff) << 32);
@@ -70,6 +71,7 @@ impl InlineCopies {
             guest_address: address,
             host_address,
             bytes,
+            read_only: memory.read_only(address, u64::from(bytes)),
         })
     }
 }

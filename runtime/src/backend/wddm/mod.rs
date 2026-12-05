@@ -6,7 +6,7 @@ mod private;
 mod sparse;
 
 pub use self::diagnostics::{DeviceState, ExecutionState, PageFault};
-pub use self::guest::{GuestWindow, GUEST_PAGE_BYTES, IMPORT_WINDOW_BYTES};
+pub use self::guest::{GuestWindow, ReadOnlyWindow, GUEST_PAGE_BYTES, IMPORT_WINDOW_BYTES};
 pub use self::interop::{OpenedFence, QueueFence, SharedFence, SharedResourceData};
 pub use self::private::SharedRecords;
 pub use super::MemoryKind;

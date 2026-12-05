@@ -6,6 +6,9 @@ use crate::{Error, Result};
 
 /// Guest memory read in place.
 pub trait GuestMemoryReader {
+    /// Whether the shader binary is CPU-readable and protected against GPU writes.
+    /// Unknown permissions must return false.
+    fn read_only(&self, _address: u64, _bytes: u64) -> bool { false }
     /// `count` dwords at `address`, all of them or an error.
     fn read_words(&self, address: u64, count: usize) -> Result<Vec<u32>>;
 
@@ -32,6 +35,19 @@ impl ProcessMemory {
 }
 
 impl GuestMemoryReader for ProcessMemory {
+    fn read_only(&self, address: u64, bytes: u64) -> bool {
+        use crate::agc::driver::anyps5::GuestArena;
+        let Some(end) = address.checked_add(bytes).filter(|_| address != 0 && bytes != 0) else { return false };
+        let Some(host) = crate::agc::driver::Driver::get().started() else { return false };
+        let mut cursor = address;
+        while cursor < end {
+            let Some((_, next, protection)) = host.arena.memory_protection(cursor) else { return false };
+            if next <= cursor || protection & 0x21 != 1 { return false; }
+            cursor = next.min(end);
+        }
+        true
+    }
+
     fn read_words(&self, address: u64, count: usize) -> Result<Vec<u32>> {
         let words = self.read_up_to(address, count)?;
         if words.len() != count {

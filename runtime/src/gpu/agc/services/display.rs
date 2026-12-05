@@ -191,9 +191,16 @@ impl Shared {
 
 /// A delivered flip whose buffer VideoOut has still to read.
 struct Shown {
+    slots: DisplaySlots,
     slot: usize,
     wait: Wait,
     since: Instant,
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        self.slots.finish_read(self.slot);
+    }
 }
 
 /// The DisplayService: started when the device opens, stopped before the slots' memory goes.
@@ -332,13 +339,23 @@ impl Delivery {
     }
 
     fn run(mut self) {
+        let mut shutting_down = false;
         while !self.shared.stop.load(Ordering::Acquire) {
+            if shutting_down {
+                for slot in 0..SLOTS {
+                    self.shared.slots.acknowledge(slot);
+                }
+                std::thread::park_timeout(PENDING_POLL);
+                continue;
+            }
             let pending = match self.scan() {
                 Ok(pending) => pending,
                 Err(failure) => {
-                    if failure.code != result::SHUTDOWN {
-                        self.shared.flips.fail(&failure.message);
+                    if failure.code == result::SHUTDOWN {
+                        shutting_down = true;
+                        continue;
                     }
+                    self.shared.flips.fail(&failure.message);
                     return;
                 }
             };
@@ -378,10 +395,11 @@ impl Delivery {
             // Install the read before releasing the claim. The GPU's 64-bit wait
             // sees a nonzero claim or reader count until every earlier read finishes.
             slots.add_reader(slot);
-            if self.shown.send(Shown { slot, wait, since: Instant::now() }).is_err() {
+            let delivered = self.shown.send(Shown { slots, slot, wait, since: Instant::now() });
+            slots.acknowledge(slot);
+            if delivered.is_err() {
                 return Err(Failure::new(result::SHUTDOWN, "the display release thread has stopped"));
             }
-            slots.acknowledge(slot);
         }
         Ok(pending)
     }
@@ -425,9 +443,7 @@ impl Release {
         while let Ok(shown) = delivered.try_recv() {
             self.shown.push_back(shown);
         }
-        for shown in std::mem::take(&mut self.shown) {
-            self.shared.slots.finish_read(shown.slot);
-        }
+        self.shown.clear();
     }
 
     /// How long the oldest graphics batch still on the GPU has been there; zero when none is.
@@ -451,7 +467,6 @@ impl Release {
             if read || (waited >= READ_LIMIT && self.graphics_waited() >= READ_LIMIT) {
                 let slot = shown.slot;
                 self.shown.remove(index);
-                self.shared.slots.finish_read(slot);
                 if !read {
                     let forced = self.shared.forced.fetch_add(1, Ordering::Relaxed) + 1;
                     if forced <= READ_LIMIT_REPORTS || forced % 1000 == 0 {

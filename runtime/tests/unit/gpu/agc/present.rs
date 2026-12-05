@@ -44,9 +44,13 @@ fn native_shared_slots_capture_overlay_reuse_and_resize() {
         let mut overlay = device.allocate_kind((width * height * 4) as usize, MemoryKind::Device).unwrap();
         let descriptor = |address| DisplayBufferDesc { address, width, height, pixel_format: 0x8000_0000_0000_0000, tiling_mode: 1, pitch_in_pixel: width, dcc_address: 0, dcc_clear_color: 0, alignment: 4096 };
         let (main_desc, plane_desc) = (descriptor(main.address()), descriptor(overlay.address()));
-        for number in 1..=3 {
+        // Go beyond the swapchain's three initial buffers: a frozen desktop can
+        // accept setup frames without ever consuming subsequent presents.
+        for number in 1..=12 {
             window.pump();
-            assert!(presenter.wait_for_frame(std::time::Duration::from_secs(2)).unwrap());
+            assert!(presenter.wait_for_frame(std::time::Duration::from_secs(2)).unwrap(),
+                "frame {number}: the desktop did not consume the previous present; statistics {:?}",
+                presenter.statistics());
             // CPU writes are test input fixtures, never a presentation conversion.
             let mut pixels = Vec::new();
             for y in 0..height { for x in 0..width { pixels.extend([number as u8 * 20 + (x % 16) as u8, 30 + (y % 16) as u8, 80, 255]); } }
@@ -78,6 +82,33 @@ fn target_of(window: &TestWindow, presenter: &D3d12Presenter, canvas: Canvas, ge
     NativeTarget { window: window.0 as usize, generation, canvas, footprint: presenter.footprint(),
         slots: presenter.slot_handles().into_iter().map(|handle| NtHandle::duplicate(handle as usize).unwrap()).collect(),
         ready: NtHandle::duplicate(presenter.ready_fence_handle() as usize).unwrap(), copied: NtHandle::duplicate(presenter.copy_fence_handle() as usize).unwrap(), replaces_lost }
+}
+
+#[test]
+#[ignore = "requires an active Windows desktop and real native AMD/D3D12 GPU queues"]
+fn native_window_keeps_consuming_full_size_frames() {
+    let window = TestWindow::new();
+    let mut device = Device::open().unwrap();
+    let isa = crate::gpu::target::host_target(device.identity());
+    let luid = (device.identity().luid_low, device.identity().luid_high);
+    for (width, height) in [(64, 32), (3840, 2160)] {
+        let mut display = NativeDisplay::new(&mut device, isa).unwrap();
+        let canvas = Canvas::exact(width, height).unwrap();
+        let mut presenter = D3d12Presenter::create(Adapter::Luid(luid.0, luid.1),
+            Output::Window(window.0.cast()), SlotSource::Native, PresenterConfig::new(width, height)).unwrap();
+        let generation = handoff::next_generation();
+        let mut target = Some(target_of(&window, &presenter, canvas, generation, false));
+        for number in 1..=12 {
+            window.pump();
+            assert!(presenter.wait_for_frame(std::time::Duration::from_secs(2)).unwrap(),
+                "{width}x{height} frame {number}: {:?}", presenter.statistics());
+            display.present(&mut device, target.take(), NativeFrame { generation, number,
+                buffer: None, plane: None }, None, &[]).unwrap();
+            presenter.present(number).unwrap();
+            presenter.wait_copied(number).unwrap();
+        }
+        eprintln!("FULL_SIZE_PRESENT {width}x{height}: {:?}", presenter.statistics());
+    }
 }
 
 /// A presenter whose D3D12 device goes away between the native conversion of a frame and its
@@ -201,4 +232,91 @@ fn display_conversion_runs_while_the_graphics_queue_waits_in_its_ib() {
     assert_eq!(&output.read().unwrap()[..4], &0xffaabbccu32.to_le_bytes());
     let words: Vec<_> = readback.read().unwrap()[..12].chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
     assert_eq!(words, registers.map(|(_, value)| value));
+}
+
+/// Separates Driver conversion from the D3D12 DIRECT copy. The CPU always releases the
+/// graphics gate after 350 ms, so diagnosing a non-preemptible wait cannot trigger a TDR.
+#[test]
+#[ignore = "diagnostic requiring native AMD WDDM and D3D12 queues"]
+fn d3d12_copy_progress_while_native_graphics_waits() {
+    use crate::amd::defs::cp_gfx11::pfp::WAIT_REG_MEM as Wait;
+    use crate::gpu::packets::PacketStream;
+    use std::time::{Duration, Instant};
+
+    let mut device = Device::open().unwrap();
+    let luid = (device.identity().luid_low, device.identity().luid_high);
+    let mut config = PresenterConfig::new(64, 32);
+    config.readback = true;
+    let mut presenter = D3d12Presenter::create(Adapter::Luid(luid.0, luid.1),
+        Output::Offscreen, SlotSource::Native, config).unwrap();
+    let generation = handoff::next_generation();
+    let target = NativeTarget { window: 0, generation, canvas: Canvas::exact(64, 32).unwrap(),
+        footprint: presenter.footprint(),
+        slots: presenter.slot_handles().into_iter().map(|h| NtHandle::duplicate(h as usize).unwrap()).collect(),
+        ready: NtHandle::duplicate(presenter.ready_fence_handle() as usize).unwrap(),
+        copied: NtHandle::duplicate(presenter.copy_fence_handle() as usize).unwrap(), replaces_lost: false };
+    let isa = crate::gpu::target::host_target(device.identity());
+    let mut display = NativeDisplay::new(&mut device, isa).unwrap();
+    display.present(&mut device, Some(target), NativeFrame { generation, number: 1,
+        buffer: None, plane: None }, None, &[]).unwrap();
+    // Drain setup before the experiment; F_ready is already satisfied when D3D12 queues its copy.
+    let ready_deadline = Instant::now() + Duration::from_secs(1);
+    while presenter.ready() < 1 {
+        assert!(Instant::now() < ready_deadline, "F_ready did not arrive");
+        std::thread::yield_now();
+    }
+    let mut gate = device.allocate_kind(4096, MemoryKind::Readback).unwrap();
+    gate.fill(0).unwrap();
+    let mut commands = PacketStream::new();
+    commands.context_control_no_shadowing().unwrap();
+    commands.copy_timestamp(gate.address() + 8).unwrap();
+    let mut wait = [0; Wait::WORDS as usize];
+    Wait::FUNCTION.set(&mut wait, Wait::enums::function::EQUAL_TO_THE_REFERENCE_VALUE);
+    Wait::MEM_SPACE.set(&mut wait, Wait::enums::mem_space::MEMORY_SPACE);
+    wait[2] = gate.address() as u32;
+    wait[3] = (gate.address() >> 32) as u32;
+    wait[4] = 1;
+    wait[5] = u32::MAX;
+    Wait::POLL_INTERVAL.set(&mut wait, 10);
+    commands.raw_packet(Wait::OPCODE, 0, &wait[1..]).unwrap();
+    // Use the real guest submission path: graphics IB flags include NO_PREEMPTION.
+    let mut image = commands.into_words();
+    image.resize(image.len().next_multiple_of(8), crate::gpu::agc::NOP_PAD);
+    let targets = device.share_targets(&[]).unwrap();
+    let gate_cpu = gate.mapping().unwrap().0 as usize;
+    let released = std::sync::atomic::AtomicBool::new(false);
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        // Start the fuse before queuing graphics; scope joins it even when a later call panics.
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(350));
+            released.store(true, std::sync::atomic::Ordering::Release);
+            // SAFETY: gate stays mapped outside this scope, including while unwinding.
+            unsafe { std::sync::atomic::AtomicU32::from_ptr(gate_cpu as *mut u32) }
+                .store(1, std::sync::atomic::Ordering::Release);
+            eprintln!("D3D12_DIRECT_GATE released_at={:?}", began.elapsed());
+        });
+        let serial = device.queue_images_after(QueueKind::Graphics, &[], &[image], &targets).unwrap();
+        // Confirm the ME reached the packet immediately before WAIT before queuing D3D12.
+        // SAFETY: aligned readback memory stays mapped for the whole scope.
+        let reached = unsafe { std::sync::atomic::AtomicU64::from_ptr((gate_cpu + 8) as *mut u64) };
+        while reached.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            assert!(!released.load(std::sync::atomic::Ordering::Acquire), "graphics did not reach the gate before its fuse");
+            std::thread::yield_now();
+        }
+        let was_waiting = device.sample_completed_on(QueueKind::Graphics).is_some_and(|n| n < serial);
+        presenter.queue(1, false).unwrap();
+        let mut completed_before_release = None;
+        while !released.load(std::sync::atomic::Ordering::Acquire) {
+            if presenter.copied() >= 1 && completed_before_release.is_none() {
+                completed_before_release = Some(began.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        device.wait_on(QueueKind::Graphics, serial).unwrap();
+        presenter.wait_copied(1).unwrap();
+        eprintln!("D3D12_DIRECT_GATE graphics_reached=true graphics_waiting={was_waiting} copied_before_release={completed_before_release:?} total={:?}", began.elapsed());
+        assert!(was_waiting, "graphics did not remain at the CPU gate");
+    });
+    assert_eq!(presenter.read_back(1).unwrap().len(), presenter.footprint().required_bytes() as usize);
 }

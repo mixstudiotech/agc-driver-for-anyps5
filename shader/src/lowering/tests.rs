@@ -64,7 +64,7 @@ fn sdk_clear_inline_positions_relocate_only_memory_operands() {
     let words: Vec<_> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
     // Include a base crossing 4 GiB to test the GETPC/add/addc propagation, not just low VAs.
     for guest in [0x58_4100, 0xffff_ff00] {
-        let data = InlineData { guest_address: guest, host_address: 0x2_7000_0000, bytes: bytes.len() as u32 };
+        let data = InlineData { guest_address: guest, host_address: 0x2_7000_0000, bytes: bytes.len() as u32, read_only: false };
         let interface = ShaderInterface { guest_code_address: Some(guest), inline_data: Some(data),
             guest_pgm_rsrc1: Some(0x622c0042), guest_pgm_rsrc2: Some(0x30002),
             descriptor_lut: Some(LUT_ADDRESS),
@@ -103,7 +103,7 @@ fn inline_reads_are_not_redirected_when_the_program_can_write_buffers() {
         0xbe80_1f00, 0x8000_ff00, 0x140, 0x8201_0180,
         0xe03c_1000, 0x8000_0000, // buffer_load_dwordx3
         0xe07c_1000, 0x8000_0000, S_ENDPGM]; // buffer_store_dwordx3
-    let data = InlineData { guest_address: 0x58_4100, host_address: 0x2_7000_0000, bytes: 0x400 };
+    let data = InlineData { guest_address: 0x58_4100, host_address: 0x2_7000_0000, bytes: 0x400, read_only: false };
     let interface = ShaderInterface { guest_code_address: Some(data.guest_address), inline_data: Some(data),
         descriptor_lut: Some(LUT_ADDRESS), ..ShaderInterface::default() };
     let mut read_only = words.clone();

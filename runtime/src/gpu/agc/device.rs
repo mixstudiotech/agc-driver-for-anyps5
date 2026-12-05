@@ -5,6 +5,8 @@
 //! services observe publications while work is running.
 
 mod execution;
+#[cfg(all(feature = "wddm", target_os = "windows"))]
+mod low_memory;
 #[cfg(test)]
 #[path = "../../../tests/unit/gpu/agc/device.rs"]
 mod tests;
@@ -24,7 +26,7 @@ use super::queue::warm::WarmQueues;
 use super::services::display::{DisplayService, DisplaySlots};
 use super::services::events::{EventService, Interrupts};
 #[cfg(feature = "capture")]
-use super::snapshot::{file, FrameSnapshot, Hold};
+use super::snapshot::{file, FrameSnapshot, Hold as SnapshotHold};
 use super::surface::{RenderedImages, Surfaces};
 use super::{Amd, Generation, HostPrograms};
 use crate::agc::cmd::packets::HostPackets;
@@ -161,6 +163,8 @@ const QUIESCE_STEP: std::time::Duration = std::time::Duration::from_millis(50);
 /// The device.
 pub struct HostDevice {
     queues: LiveQueues,
+    #[cfg(all(feature = "wddm", target_os = "windows"))]
+    low_memory: low_memory::LowMemory,
     /// Host queues by hardware queue: the graphics queue, and the warm compute queues guest
     /// compute queues were given.
     hosts: BTreeMap<Queue, HostQueue>,
@@ -258,6 +262,8 @@ impl HostDevice {
         let imports = Imports::new(arena.clone());
         let record = imports.record();
         residency.set_memory(Some(Box::new(imports)))?;
+        #[cfg(all(feature = "wddm", target_os = "windows"))]
+        let low_memory = low_memory::LowMemory::open(&mut device)?;
         let warm = WarmQueues::open(&mut device)?;
         // The compute engine stays active while the driver's submissions stop (D135, B106).
         WarmQueues::keep_engine_active(&mut device, isa)?;
@@ -379,6 +385,8 @@ impl HostDevice {
         if let Some(wake) = &wake { device.retain_completion_event(wake.clone()); }
         Ok(Self {
             queues: GpuQueues::new(residency, device),
+            #[cfg(all(feature = "wddm", target_os = "windows"))]
+            low_memory,
             hosts,
             warm,
             rinses: VecDeque::new(),
@@ -455,8 +463,8 @@ impl HostDevice {
         let serial = Self::queue_rinse(&mut self.queues.device)?;
         self.queues.device.wait_on(QueueKind::Driver, serial)?;
         match hold {
-            Hold::Labels => self.snapshot.as_mut().expect("held above").read_labels(&self.arena),
-            Hold::Memory => self.write_snapshot()?,
+            SnapshotHold::Labels => self.snapshot.as_mut().expect("held above").read_labels(&self.arena),
+            SnapshotHold::Memory => self.write_snapshot()?,
         }
         Ok(false)
     }

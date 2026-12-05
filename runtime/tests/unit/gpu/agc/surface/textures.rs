@@ -2,6 +2,27 @@ use super::*;
 use crate::amd::surface::tiling::{SW_64KB_D_X, SW_64KB_S_X};
 
 #[test]
+fn six_e_four_writers_keep_native_storage_without_software_float_repacking() -> Result<()> {
+    use crate::amd::surface::formats::TexelFormat;
+    let base = va::GUEST_WINDOW_BASE;
+    let words = [(base >> 8) as u32, (131 << 20) | (3 << 30), 15 | (15 << 14),
+        (9 << 28) | (SW_64KB_S_X << 20) | 0xfac, 0, 0, 0, 0];
+    let format = TexelFormat::from_gfx10(131)?;
+    assert_eq!(format.bits, [10, 10, 10, 2]);
+    assert_eq!((format.bytes_per_element(), format.block_extent()), (4, (1, 1)));
+    let view = ImageView::decode(words).unwrap();
+    let written = view.written_layout(HostDescriptors::Gfx11)?;
+    let copy = view.copy(HostDescriptors::Gfx11)?;
+    assert_eq!(written.host.bytes_per_element, 4);
+    assert_eq!(written.host, *copy.host.desc());
+    assert_eq!((HostDescriptors::Gfx11.tsharp(words)[1] >> 20) & 0x1ff, 227);
+    let mut output = [0xa5; 4];
+    assert!(format.encode([1.0f32.to_bits(); 4], &mut output).is_err());
+    assert_eq!(output, [0xa5; 4], "an unsupported numeric clear must not corrupt storage");
+    Ok(())
+}
+
+#[test]
 fn a_report_names_the_xor_free_host_copy_of_the_entire_mip_chain() -> Result<()> {
     let base = va::GUEST_WINDOW_BASE;
     let words = [

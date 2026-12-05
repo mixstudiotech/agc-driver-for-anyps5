@@ -89,7 +89,10 @@ impl Call {
         }
         match host.service.submit(queue, address as u64, dwords) {
             Ok(()) => 0,
-            Err(failure) => self.fail(failure),
+            Err(failure) => {
+                driver.await_cancelled_submission(&failure);
+                self.fail(failure)
+            }
         }
     }
 

@@ -93,6 +93,9 @@ pub mod va {
     /// guest memory mapped without an address (GuestArena's DefaultAllocationStart). Guest
     /// memory below it is never same-VA on the GPU.
     pub const GUEST_WINDOW_BASE: u64 = 0x0002_0000_0000;
+    /// Read-only guest data below the same-VA window is addressed through this separate window.
+    /// Reserve it before allocating runtime memory, whose allocator starts at 2 TiB.
+    pub const LOW_GUEST_OFFSET: u64 = 0x0300_0000_0000;
     /// Same-VA imports never cross a boundary of this size in guest address space, so a guest
     /// unmap or remap only touches the imports of the windows it covers.
     pub const IMPORT_WINDOW_BYTES: u64 = 8 << 20;

@@ -979,7 +979,7 @@ fn e_translated_occlusion_clear() -> Outcome<()> {
                 inline_data: (inline && !control).then_some(shader::InlineData {
                     guest_address: original,
                     host_address: guest.address() + offset as u64,
-                    bytes: bytes.len() as u32,
+                    bytes: bytes.len() as u32, read_only: false,
                 }),
                 ps_input_ena: pixel.then_some(2),
                 ps_input_addr: pixel.then_some(2),
