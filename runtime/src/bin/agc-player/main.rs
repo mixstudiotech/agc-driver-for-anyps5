@@ -746,14 +746,14 @@ fn retranslate(index: &Index, memory: &Memory) {
     different.iter().chain(&failed).take(20).for_each(|line| println!("  {line}"));
 }
 
-fn programs(index: &Index, frame: &Frame, paths: &[(usize, String)], memory: &Memory) {
-    let guests: HashMap<u64, (u64, u8)> = index.programs.iter().map(|&(host, guest, stage)| (host & 0xff_ffff_ffff, (guest, stage))).collect();
+fn programs(index: &Index, frame: &Frame, paths: &[(usize, String)], _memory: &Memory) {
+    println!("CX: observed host state-image/stub/IB writes; ? means unknown. Initial preamble shadow state is not reconstructed. GPU memory effects are not replayed; LOAD values are snapshot-memory observations.");
+    println!("CX register layout: {}", index.translation_targets.map_or("gfx115 assumed (snapshot has no target)".to_string(), |targets| format!("{:?}", targets.isa)));
+    let guests: HashMap<u64, (u64, u8)> = index.programs.iter().map(|&(host, guest, stage)| (host, (guest, stage))).collect();
     let path_of: HashMap<usize, &str> = paths.iter().map(|(work, path)| (*work, path.as_str())).collect();
-    let name = |lo: u32| -> String {
-        if lo == 0 {
-            return "-".into();
-        }
-        let host = u64::from(lo) << 8;
+    let name = |lo: u32, address: Option<u64>| -> String {
+        let Some(host) = address else { return format!("lo={lo:08x} hi=?") };
+        if host == 0 { return "-".into(); }
         match guests.get(&host) {
             Some(&(guest, _)) => format!("0x{host:x}=guest 0x{guest:x}"),
             None => format!("0x{host:x}=?"),
@@ -765,24 +765,31 @@ fn programs(index: &Index, frame: &Frame, paths: &[(usize, String)], memory: &Me
         let rsrc = |rsrc1: u32, rsrc2: u32| format!("vgpr {} sgpr {} scratch {} user {} lds {}", rsrc1 & 0x3f, (rsrc1 >> 6) & 0xf, rsrc2 & 1, (rsrc2 >> 1) & 0x1f, (rsrc2 >> 15) & 0x1ff);
         let s = event.state;
         let what = match event.kind {
-            Kind::Draw => format!("draw ps {} vs {} | ps {} rsrc3 {:08x} rsrc4 {:08x}", name(event.programs[0]), name(event.programs[1]), rsrc(s[0], s[1]), s[2], s[3]),
+            Kind::Draw => format!("draw ps {} vs {} | ps {} rsrc3 {:08x} rsrc4 {:08x}", name(event.programs[0], event.program_addresses[0]), name(event.programs[1], event.program_addresses[1]), rsrc(s[0], s[1]), s[2], s[3]),
             _ => {
-                let size = match memory.words(event.address, 4) {
-                    Some(words) if (words[0] >> 8) & 0xff == 0x15 => format!("{}x{}x{}", words[1], words[2], words[3]),
-                    Some(_) => "indirect".into(),
-                    None => "?".into(),
+                let size = match event.command_words.as_slice() {
+                    words if words.len() >= 4 && (words[0] >> 8) & 0xff == 0x15 => format!("{}x{}x{}", words[1], words[2], words[3]),
+                    [] => "?".into(),
+                    _ => "indirect".into(),
                 };
-                format!("dispatch cs {} | {} rsrc3 {:08x} limits {:08x} threads {}x{}x{} tmpring {:08x} groups {size}", name(event.programs[0]), rsrc(s[0], s[1]), s[2], s[3], s[4] & 0x3ff, s[5] & 0x3ff, s[6] & 0x3ff, s[7])
+                format!("dispatch cs {} | {} rsrc3 {:08x} limits {:08x} threads {}x{}x{} tmpring {:08x} groups {size}", name(event.programs[0], event.program_addresses[0]), rsrc(s[0], s[1]), s[2], s[3], s[4] & 0x3ff, s[5] & 0x3ff, s[6] & 0x3ff, s[7])
             }
         };
-        println!("work {work:>4} batch {:>2} {what}  {}", event.batch, path_of.get(&work).copied().unwrap_or(""));
+        let recorded = event.recorded_at.map_or("?".to_string(), |at| format!("0x{at:x}"));
+        println!("work {work:>4} batch {:>2} actual=0x{:x} recorded_at={recorded} {what}  {}", event.batch, event.address, path_of.get(&work).copied().unwrap_or(""));
+        if let Some(context) = &event.context {
+            for line in context.lines() { println!("  cx {line}"); }
+            println!("  vs_ud {}", event.vertex_user_data.iter().enumerate().map(|(index, value)|
+                format!("{index}:{}", value.map_or("?".to_string(), |value| format!("{value:08x}")))).collect::<Vec<_>>().join(" "));
+        }
     }
 }
 
 /// What the breadcrumbs of the snapshot say (`APS5_AGC_BREADCRUMBS=1`, PLAN §15): the command
 /// each engine's parser reached last, and every page of command memory whose last command the
 /// parser reached is not the one the end of the pipe got to. Each command with the draw or
-/// dispatch it stands before in the newest batch that has it, and the `packets` packets from it on.
+/// dispatch it stands before. Copied recording addresses can name several execution occurrences;
+/// all candidates are printed rather than choosing a batch, followed by their actual packets.
 fn crumbs(index: &Index, frame: &Frame, paths: &[(usize, String)], memory: &Memory, packets: usize) {
     use agcdrv::agc::cmd::packets::HostPackets;
     use agcdrv::agc::target::Queue as Engine;
@@ -792,35 +799,57 @@ fn crumbs(index: &Index, frame: &Frame, paths: &[(usize, String)], memory: &Memo
     };
     let word = |offset: u64| memory.words(base + offset, 2).map_or(0, |words| u64::from(words[0]) | u64::from(words[1]) << 32);
     let path_of: HashMap<usize, &str> = paths.iter().map(|(work, path)| (*work, path.as_str())).collect();
-    let guests: HashMap<u64, u64> = index.programs.iter().map(|&(host, guest, _)| (host & 0xff_ffff_ffff, guest)).collect();
-    let program = |lo: u32| guests.get(&(u64::from(lo) << 8)).map_or(format!("0x{:x}=?", u64::from(lo) << 8), |guest| format!("0x{:x}=guest 0x{guest:x}", u64::from(lo) << 8));
-    let describe = |command: u64| {
-        if command == 0 {
-            return "nothing".to_string();
-        }
-        // A breadcrumb holds the address its command was recorded at; the command's draw or
-        // dispatch packet lies a few packets behind it at most.
-        let near = |event: &&frame::Event| event.work.is_some() && event.address >= command && event.address - command < 512;
-        let Some(newest) = frame.events.iter().rev().find(near).map(|event| event.batch) else {
-            return format!("0x{command:x}, which no batch of the snapshot has");
-        };
-        let event = frame.events.iter().filter(|event| event.batch == newest).filter(near).min_by_key(|event| event.address).expect("the batch has one");
+    let guests: HashMap<u64, u64> = index.programs.iter().map(|&(host, guest, _)| (host, guest)).collect();
+    let program = |lo: u32, address: Option<u64>| match address {
+        Some(host) => guests.get(&host).map_or(format!("0x{host:x}=?"), |guest| format!("0x{host:x}=guest 0x{guest:x}")),
+        None => format!("lo={lo:08x} hi=?"),
+    };
+    let candidate = |event: &frame::Event| {
         let work = event.work.expect("found by it");
         let batch = &index.batches[event.batch];
         let what = match event.kind {
-            Kind::Draw => format!("draw ps {} vs {}", program(event.programs[0]), program(event.programs[1])),
-            _ => format!("dispatch cs {}", program(event.programs[0])),
+            Kind::Draw => format!("draw ps {} vs {}", program(event.programs[0], event.program_addresses[0]), program(event.programs[1], event.program_addresses[1])),
+            _ => format!("dispatch cs {}", program(event.programs[0], event.program_addresses[0])),
         };
-        format!("0x{command:x}: work {work} of batch {} ({:?} #{}), {what}  {}", event.batch, batch.queue, batch.serial, path_of.get(&work).copied().unwrap_or(""))
+        let recorded = event.recorded_at.map_or("?".to_string(), |at| format!("0x{at:x}"));
+        format!("actual=0x{:x} recorded_at={recorded}: work {work} of batch {} ({:?} #{}), {what}  {}", event.address, event.batch, batch.queue, batch.serial, path_of.get(&work).copied().unwrap_or(""))
+    };
+    let describe = |command: u64| {
+        if command == 0 { return "nothing".to_string(); }
+        let candidates = frame.command_candidates(command);
+        match candidates.as_slice() {
+            [] => format!("0x{command:x}, which has no exact execution/recording association in the snapshot"),
+            [event] => format!("0x{command:x}: {}", candidate(event)),
+            _ => format!("0x{command:x}: ambiguous, {} candidates:\n{}", candidates.len(), candidates.iter()
+                .map(|event| format!("crumbs:     candidate {}", candidate(event))).collect::<Vec<_>>().join("\n")),
+        }
     };
     let show = |command: u64| {
-        let mut at = command;
-        for _ in 0..packets {
-            let Some(count) = memory.words(at, 1).and_then(|header| agcdrv::gpu::agc::packet_dwords(header[0])) else { break };
-            let Some(words) = memory.words(at, count) else { break };
-            let shown: Vec<String> = words.iter().take(10).map(|word| format!("{word:08x}")).collect();
-            println!("crumbs:     0x{at:x} opcode 0x{:02x} {count:>3} dwords: {}{}", (words[0] >> 8) & 0xff, shown.join(" "), if count > 10 { " ..." } else { "" });
-            at += count as u64 * 4;
+        for event in frame.command_candidates(command) {
+            println!("crumbs:   execution candidate {}", candidate(event));
+            let mut at = event.address;
+            let kept = &index.batches[event.batch].buffers;
+            let read = |address: u64, count: usize| {
+                kept.iter().find_map(|(base, words)| {
+                    let offset = usize::try_from(address.checked_sub(*base)?).ok()?;
+                    if offset % 4 != 0 { return None; }
+                    let start = offset / 4;
+                    words.get(start..start.checked_add(count)?).map(|words| words.to_vec())
+                })
+            };
+            for index in 0..packets {
+                let words = if index == 0 { Some(event.command_words.clone()) } else {
+                    read(at, 1).and_then(|header| agcdrv::gpu::agc::packet_dwords(header[0])).and_then(|count| read(at, count))
+                };
+                let Some(words) = words.filter(|words| !words.is_empty()) else {
+                    println!("crumbs:     0x{at:x}: no retained bytes for this execution; snapshot end memory is not substituted");
+                    break;
+                };
+                let count = words.len();
+                let shown: Vec<String> = words.iter().take(10).map(|word| format!("{word:08x}")).collect();
+                println!("crumbs:     0x{at:x} opcode 0x{:02x} {count:>3} dwords: {}{}", (words[0] >> 8) & 0xff, shown.join(" "), if count > 10 { " ..." } else { "" });
+                at += count as u64 * 4;
+            }
         }
     };
     for (name, engine) in [("graphics", Engine::Graphics), ("compute", Engine::Compute), ("either", Engine::Any)] {

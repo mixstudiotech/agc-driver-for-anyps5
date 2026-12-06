@@ -2,6 +2,54 @@ use super::*;
 use crate::amd::surface::tiling::{SW_64KB_D_X, SW_64KB_S_X};
 
 #[test]
+fn a_sparse_cut_inside_a_mip_cannot_be_replaced_by_a_shorter_mip_chain() -> Result<()> {
+    let base = va::GUEST_WINDOW_BASE;
+    let desc = SurfaceDesc {
+        swizzle_mode: 5, width: 128, height: 128, depth: 1, layers: 1, mip_levels: 8,
+        bytes_per_element: 16, fragments: 0, pitch_elements: 0, volume: false, pipe_bank_xor: 0,
+    };
+    let guest = SurfaceLayout::new(&desc)?;
+    let host = SurfaceLayout::host(&SurfaceDesc { swizzle_mode: 6, ..desc })?;
+    let bytes = guest.size_bytes().max(host.size_bytes());
+    let texture = TextureCopy {
+        range: GuestRange::new(base, bytes),
+        extent: GuestRange::new(base, bytes),
+        live: PageSpans::exact([GuestRange::new(base, bytes)]),
+        dispatches: copy_dispatches(&guest, base, &host, va::mirror(base), 0..8)?,
+        guest, host, origin: base, whole: 0..8, levels: 0..8,
+    };
+    let partial = texture.mapped_part(base + 0x16000)?.expect("small mips fit");
+    assert_eq!(partial.levels, 1..8);
+    assert_eq!(partial.range.bytes, 0x16000);
+    let shortened = partial.mapped_part(base + 0xc000)?.expect("smaller mips fit");
+    assert_eq!(shortened.levels, 2..8);
+    assert_eq!(shortened.range.bytes, 0x6000);
+    let mut retained_larger_mip_elements = 0;
+    let mut invalidated_elements = 0;
+    for level in partial.levels.clone() {
+        let [width, height, depth] = partial.guest.mip_extent(level);
+        assert_eq!(depth, 1);
+        for y in 0..height {
+            for x in 0..width {
+                let source = partial.guest.element_offset(x, y, 0, level)?;
+                let destination = partial.host.element_offset(x, y, 0, level)?;
+                assert_eq!(source / 4096, destination / 4096);
+                let source_lost = (0xc000..0x2c000).contains(&source);
+                assert_eq!(source_lost, (0xc000..0x2c000).contains(&destination));
+                invalidated_elements += usize::from(source_lost);
+                if level == 1 && !source_lost {
+                    assert!(destination >= shortened.range.bytes);
+                    retained_larger_mip_elements += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(invalidated_elements, 2560);
+    assert_eq!(retained_larger_mip_elements, 1536);
+    Ok(())
+}
+
+#[test]
 fn six_e_four_writers_keep_native_storage_without_software_float_repacking() -> Result<()> {
     use crate::amd::surface::formats::TexelFormat;
     let base = va::GUEST_WINDOW_BASE;

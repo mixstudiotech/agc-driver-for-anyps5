@@ -216,8 +216,11 @@ impl<W: ResidencyWindow> GuestResidency<W> {
     /// The imports [`Self::sparse_bind`] makes for `range`, and the runs they cover: O(windows,
     /// imports and physical runs met), not O(pages). A part AnyPS5 is changing the mapping of (a
     /// range a release retires) refuses imports until it has, so it waits as a lost part for a
-    /// later synchronization (D150).
+    /// later synchronization (D150). The sparse snapshot and CPU mappings are published
+    /// separately: a refusal can also precede the device's release request. Keep successful
+    /// runs and remember the refused part, rather than failing the whole logical transition.
     pub(super) fn bind_sparse_runs(&mut self, device: &mut W::Device, range: GuestRange) -> Result<Vec<GuestRange>> {
+        if !self.retiring.is_empty() { self.refresh_retirements()?; }
         let mut bound = Vec::new();
         for piece in super::window_pieces(range) {
             for gap in self.gaps(piece) {
@@ -229,8 +232,16 @@ impl<W: ResidencyWindow> GuestResidency<W> {
                     // No resident sparse page is evicted to make room for another binding:
                     // physical residency changes only through binds, unbinds and AnyPS5's
                     // releases.
-                    self.make_import(device, part, Origin::Named(range), &BTreeSet::new())?;
-                    bound.push(part);
+                    match self.make_import(device, part, Origin::Sparse(range), &BTreeSet::new()) {
+                        Ok(_) => bound.push(part),
+                        Err(error) if error.kind == crate::ErrorKind::Busy => {
+                            self.lose_sparse(part);
+                            if std::env::var_os("APS5_AGC_TRACE_SPARSE_IMPORTS").is_some() {
+                                crate::diag!("[agc] sparse import deferred for {part}: {}", error.message);
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
                     at = part.end();
                 }
                 self.lose_sparse(GuestRange::new(at, gap.end() - at));

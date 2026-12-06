@@ -2,7 +2,7 @@
 
 use super::packets::HostPackets;
 use super::tables::TableConverter;
-use super::view::{AddressFields, PacketHeader, PacketView};
+use super::view::{AcquireLayout, AddressFields, PacketHeader, PacketView};
 pub use super::view::{PatchError, PatchResult, SCE_AGC_ERROR_PACKET_MISMATCH};
 use super::{CpParameter, HostGeneration};
 use crate::agc::header;
@@ -96,9 +96,7 @@ impl<'a> Patcher<'a> {
                 count,
                 add: false,
             } => unsafe { self.indirect_set_num_registers(words, bank, count) },
-            Patch::AcquireEngine(_) => {
-                Err(Error::unsupported("direct host acquire has no engine patch").into())
-            }
+            Patch::AcquireEngine(engine) => self.acquire_set_engine(words, queue, engine),
         }
     }
 
@@ -107,10 +105,33 @@ impl<'a> Patcher<'a> {
     ///
     /// # Safety
     /// `packet` is a command a record export returned. Its entire footprint is readable and
-    /// exclusively writable for the returned borrow.
+    /// exclusively writable for the returned borrow. Native mapping checks do not replace
+    /// that contract; without a native backend the offline caller supplies the whole range.
     pub unsafe fn command<'w>(&self, packet: *mut u32) -> PatchResult<&'w mut [u32]> {
         // SAFETY: the caller's contract: a recorded packet starts at `packet`.
-        let length = unsafe { PacketHeader::read(packet) }?.dwords();
+        let header = unsafe { PacketHeader::read(packet) }?;
+        let length = header.dwords();
+        if AcquireLayout::is_header(header) {
+            #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
+            use crate::agc::driver::{anyps5::Anyps5, memory::GuestAccess};
+            #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
+            let address = packet as u64;
+            #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
+            if !GuestAccess::<Anyps5>::mapped_range(address, (AcquireLayout::PREFIX_DWORDS * 4) as u64, true) {
+                return Err(Error::invalid("compound acquire prefix is not writable memory").into());
+            }
+            // SAFETY: the native query above or the offline caller's complete-range contract.
+            let prefix = unsafe { std::slice::from_raw_parts(packet, AcquireLayout::PREFIX_DWORDS) };
+            let layout = AcquireLayout::from_prefix(prefix)?.ok_or(PatchError::PacketMismatch)?;
+            #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
+            if !GuestAccess::<Anyps5>::mapped_range(address, (layout.dwords() * 4) as u64, true) {
+                return Err(Error::invalid("compound acquire footprint is not writable memory").into());
+            }
+            // SAFETY: the native query above or the offline caller's fixed-footprint contract.
+            layout.check(unsafe { std::slice::from_raw_parts(packet, layout.dwords()) }, self.tables.constants().host, true)?;
+            // SAFETY: the caller grants exclusive patch access to this complete command.
+            return Ok(unsafe { std::slice::from_raw_parts_mut(packet, layout.dwords()) });
+        }
         // SAFETY: the header says the packet has `length` dwords.
         let first = unsafe { std::slice::from_raw_parts(packet, length) };
         let first = PacketView::new(first)?;
@@ -162,6 +183,10 @@ impl<'a> Patcher<'a> {
     }
 
     fn patch_dwords(&self, words: &[u32]) -> PatchResult<usize> {
+        if let Some(layout) = AcquireLayout::from_prefix(words)? {
+            layout.check(words, self.tables.constants().host, true)?;
+            return Ok(layout.dwords());
+        }
         let first = PacketView::new(words)?;
         let length = first.header().dwords();
         let tail = &words[length..];
@@ -485,6 +510,46 @@ impl<'a> Patcher<'a> {
 
     fn gds(&self) -> Gds {
         Gds(self.tables.constants().gds)
+    }
+
+    /// The SDK patch keeps engine's low bit, unlike the recording export's enum check.
+    /// Graphics uses ENGINE_SEL or PWS_STAGE_SEL; MEC can only keep its reserved word clear.
+    pub fn acquire_set_engine(&self, words: &mut [u32], queue: Queue, engine: u32) -> PatchResult<()> {
+        use crate::amd::defs::cp_gfx11::mec::ACQUIRE_MEM as M;
+        use pfp::ACQUIRE_MEM as A;
+        let engine = engine & 1;
+        let offset = if let Some(layout) = AcquireLayout::from_prefix(words)? {
+            if queue == Queue::Compute { return Err(PatchError::PacketMismatch) }
+            layout.check(words, self.tables.constants().host, false)?;
+            layout.acquire_offset()
+        } else { 0 };
+        let mut packet = Self::expect(&mut words[offset..], A::OPCODE, A::WORDS)?;
+        let pws1 = A::PWS_ENA.get(packet.words()) != 0;
+        let pws2 = A::PWS_ENA2.get(packet.words()) != 0;
+        if pws1 || pws2 {
+            if queue == Queue::Compute || !pws1 || !pws2 || A::PWS_STAGE_SEL.get(packet.words()) > A::enums::pws_stage_sel::CP_ME
+                || A::ENGINE_SEL.get(packet.words()) != 0
+            {
+                return Err(PatchError::PacketMismatch);
+            }
+            let stage = if engine == 0 { A::enums::pws_stage_sel::CP_PFP } else { A::enums::pws_stage_sel::CP_ME };
+            packet.set_field(A::PWS_STAGE_SEL, stage)?;
+        } else {
+            // These record exports widen graphics acquires to the full range. MEC uses
+            // a different size-high width and ordinal2 is entirely reserved on that engine.
+            let p = packet.words();
+            if p[1] == 0 && p[2] == u32::MAX && p[3] == M::COHER_SIZE_HI.field.mask() && p[4] == 0 && p[5] == 0 {
+                return if engine == 0 { Ok(()) } else {
+                    Err(Error::unsupported("the MEC acquire has no selectable PFP/ME engine").into())
+                };
+            }
+            if queue == Queue::Compute { return Err(PatchError::PacketMismatch) }
+            if p[2] != u32::MAX || p[3] != A::COHER_SIZE_HI.field.mask() || p[4] != 0 || p[5] != 0 {
+                return Err(PatchError::PacketMismatch);
+            }
+            packet.set_field(A::ENGINE_SEL, engine)?;
+        }
+        Ok(())
     }
 
     /// The legacy and cache-policy jump exports change this same address and size.

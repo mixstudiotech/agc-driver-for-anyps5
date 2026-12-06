@@ -15,6 +15,8 @@ use agcdrv::gpu::agc::NOP_PAD;
 use agcdrv::residency::Queue;
 use std::time::{Duration, Instant};
 
+mod capacity;
+
 const SUBMISSIONS: usize = 64;
 /// Far below the 2-second Windows GPU timeout.
 const LIMIT: Duration = Duration::from_secs(1);

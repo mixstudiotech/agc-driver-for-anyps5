@@ -602,6 +602,20 @@ impl<A: GuestArena + ?Sized> GuestAccess<A> {
         Self { arena, generation: 0, regions: Vec::new() }
     }
 
+    /// Checks an uncached host mapping without resolving an arena or opening a GPU. Compound
+    /// patch prefixes use it before their metadata can extend a packet's readable footprint.
+    pub fn mapped_range(address: u64, bytes: u64, writable: bool) -> bool {
+        let Some(end) = address.checked_add(bytes).filter(|_| address != 0) else { return false };
+        let mut cursor = address;
+        while cursor < end {
+            match Self::query(cursor) {
+                Some(region) if region.readable && (!writable || region.writable) && region.end > cursor => cursor = region.end,
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn region(&mut self, address: u64) -> Option<Region> {
         let found = self.regions.partition_point(|region| region.end <= address);
         if let Some(&region) = self.regions.get(found).filter(|region| region.base <= address) {

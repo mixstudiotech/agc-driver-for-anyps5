@@ -562,19 +562,25 @@ impl FrameSnapshot {
         let failed = |what: &str, error: std::io::Error| Error::new(ErrorKind::System, format!("frame snapshot: {what}: {error}"));
         let window = residency.window().guest_window();
         let mut sources: Vec<Source> = Vec::new();
-        let mut source = |kind, id, address, policy, buffer: &Buffer, used: usize| {
+        let mut source = |kind, id, address, policy, buffer: &Buffer, used: usize, offset: usize| -> Result<()> {
             if let Some((cpu, bytes)) = buffer.mapping() {
+                let available = bytes.checked_sub(offset).ok_or_else(|| Error::invalid("snapshot mirror offset exceeds its physical backing"))?;
+                let bytes = if matches!(kind, RegionKind::Mirror) { used } else { available };
+                if bytes > available { return Err(Error::invalid("snapshot mirror fragment exceeds its physical backing")); }
+                // SAFETY: checked above against the live allocation's mapped byte count.
+                let cpu = unsafe { cpu.add(offset) };
                 sources.push(Source { region: Region::new(kind, id, address, bytes as u64, policy), cpu, used: used.min(bytes) });
             }
+            Ok(())
         };
         for (id, buffer) in window.backings() {
-            source(RegionKind::Backing, id, buffer.address(), cache_code(residency.backing_cache(id).unwrap_or(ImportCache::Bypass)), buffer, usize::MAX);
+            source(RegionKind::Backing, id, buffer.address(), cache_code(residency.backing_cache(id).unwrap_or(ImportCache::Bypass)), buffer, usize::MAX, 0)?;
         }
-        for (guest, bytes, buffer) in window.mirror_runs() {
-            source(RegionKind::Mirror, bytes, guest, kind_code(MemoryKind::Device), buffer, bytes as usize);
+        for (guest, bytes, offset, buffer) in window.mirror_runs() {
+            source(RegionKind::Mirror, bytes, guest, kind_code(MemoryKind::Device), buffer, bytes as usize, offset as usize)?;
         }
         for (place, &(buffer, used)) in driver.iter().enumerate() {
-            source(RegionKind::Driver, place as u64, buffer.address(), kind_code(buffer.kind()), buffer, used);
+            source(RegionKind::Driver, place as u64, buffer.address(), kind_code(buffer.kind()), buffer, used, 0)?;
         }
         let bindings: Vec<Binding> = window.bindings().map(|(guest, bytes, backing, offset)| Binding { guest, bytes, backing, offset }).collect();
         let program_images = Self::uncovered_programs(&bindings, &programs, arena);

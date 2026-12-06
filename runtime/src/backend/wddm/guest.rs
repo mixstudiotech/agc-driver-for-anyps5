@@ -24,7 +24,7 @@ use super::{
 pub use crate::backend::va::{GUEST_PAGE_BYTES, IMPORT_WINDOW_BYTES};
 use crate::backend::guest_layout::{BackingBinding, Bindings, MirrorPiece};
 use crate::{backend::va, Error, Result};
-use std::{collections::BTreeMap, ffi::c_void, mem::size_of, rc::Rc};
+use std::{cell::Cell, collections::BTreeMap, ffi::c_void, mem::size_of, rc::Rc};
 use windows_sys::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_MAPPED, PAGE_EXECUTE_READWRITE,
     PAGE_READWRITE,
@@ -92,11 +92,22 @@ struct Mirror {
     zero: bool,
     /// Runs of mirror pages that map driver memory instead of the alias, by guest address.
     private: BTreeMap<u64, PrivateRun>,
+    /// One Buffer per physical allocation, including allocations whose last mapping went but
+    /// whose GPU uses or page-table update have not retired yet.
+    backings: BTreeMap<u32, Rc<MirrorBacking>>,
+    physical_bytes: u64,
 }
 
 struct PrivateRun {
     bytes: u64,
+    backing: Rc<MirrorBacking>,
+    offset: u64,
+}
+
+struct MirrorBacking {
     memory: Buffer,
+    mapped: Cell<u64>,
+    paging: Cell<u64>,
 }
 
 impl Device {
@@ -197,10 +208,10 @@ impl GuestWindow {
         self.bindings.iter().map(|(&guest, binding)| (guest, binding.bytes, binding.backing, binding.offset))
     }
 
-    /// The runs of driver memory the mirror maps: guest address, bytes and the memory.
+    /// The runs of driver memory the mirror maps: guest address, bytes, physical offset and memory.
     #[cfg(feature = "capture")]
-    pub fn mirror_runs(&self) -> impl Iterator<Item = (u64, u64, &Buffer)> + '_ {
-        self.mirror.iter().flat_map(|mirror| mirror.private.iter().map(|(&guest, run)| (guest, run.bytes, &run.memory)))
+    pub fn mirror_runs(&self) -> impl Iterator<Item = (u64, u64, u64, &Buffer)> + '_ {
+        self.mirror.iter().flat_map(|mirror| mirror.private.iter().map(|(&guest, run)| (guest, run.bytes, run.offset, &run.backing.memory)))
     }
 
     /// Reserves the mirror window, `[va::HOST_COPY_BASE, va::HOST_COPY_END)`, and maps every
@@ -220,7 +231,7 @@ impl GuestWindow {
                 (device.reserve_va(base, size)?, false)
             }
         };
-        self.mirror = Some(Mirror { reservation, zero, private: BTreeMap::new() });
+        self.mirror = Some(Mirror { reservation, zero, private: BTreeMap::new(), backings: BTreeMap::new(), physical_bytes: 0 });
         let bound: Vec<(u64, BackingBinding)> = self.bindings.iter().map(|(&guest, &binding)| (guest, binding)).collect();
         for (guest, binding) in bound {
             self.map_mirror_alias(device, guest, binding.bytes, binding.backing, binding.offset)?;
@@ -505,8 +516,11 @@ impl GuestWindow {
         self.map(device, &mirror.reservation, va::mirror(guest), bytes, memory.allocation.handle, 0, PROTECTION_WRITE)?;
         crate::gpu::agc::service_trace(format_args!("mirror 0x{guest:x}: mapped after {:?}", started.elapsed()));
         let mirror = self.mirror.as_mut().expect("checked above");
-        mirror.private.insert(guest, PrivateRun { bytes, memory });
-        Ok(&mirror.private[&guest].memory)
+        let backing = Rc::new(MirrorBacking { memory, mapped: Cell::new(bytes), paging: Cell::new(device.pending_paging) });
+        mirror.physical_bytes += backing.memory.size() as u64;
+        mirror.backings.insert(backing.memory.allocation.handle, backing.clone());
+        mirror.private.insert(guest, PrivateRun { bytes, backing, offset: 0 });
+        Ok(&mirror.private[&guest].backing.memory)
     }
 
     /// Ends the run of driver memory that starts at `guest`: once no submission uses it, its
@@ -515,32 +529,151 @@ impl GuestWindow {
     pub fn attach_mirror(&mut self, device: &mut Device, guest: u64) -> Result<u64> {
         let mirror = self.mirror.as_ref().ok_or_else(|| Error::invalid("the mirror window is not reserved"))?;
         let run = mirror.private.get(&guest).ok_or_else(|| Error::invalid(format!("no driver memory starts at mirror 0x{:x}", va::mirror(guest))))?;
-        if !run.memory.allocation.idle() {
+        if !run.backing.memory.allocation.idle() {
             return Err(Error::new(crate::ErrorKind::Busy, "the texture mirror is still used by queued GPU work"));
         }
         device.poll();
-        if Rc::strong_count(&run.memory.allocation) != 1 {
+        if Rc::strong_count(&run.backing.memory.allocation) != 1 {
             return Err(Error::invalid(format!("the driver memory at mirror 0x{:x} is still held after its submissions retired", va::mirror(guest))));
         }
         let bytes = run.bytes;
         let run = self.mirror.as_mut().expect("checked above").private.remove(&guest).expect("found above");
         // The alias is mapped over the memory before the memory goes: destroying an allocation
         // leaves no mapping behind, not even the zero page.
-        if let Err(error) = self.restore_mirror(device, guest, bytes).and_then(|()| device.settle_paging()) {
-            self.mirror.as_mut().expect("checked above").private.insert(guest, run);
+        if let Err(error) = self.restore_mirror(device, guest, bytes) {
+            device.session.poison("mirror attachment mapping failed after replacement began");
             return Err(error);
         }
+        run.backing.paging.set(run.backing.paging.get().max(device.pending_paging));
+        if let Err(error) = device.settle_paging() {
+            // The PTE update was already submitted. Its old physical storage remains retained;
+            // returning to the old metadata would falsely describe a rolled-back mapping.
+            device.session.poison("mirror attachment paging did not complete");
+            return Err(error);
+        }
+        run.backing.mapped.set(run.backing.mapped.get() - bytes);
         drop(run);
+        self.reap_mirror_memory(device)?;
         Ok(bytes)
     }
 
     pub fn mirror_idle(&self, guest: u64) -> bool {
-        self.mirror.as_ref().and_then(|mirror| mirror.private.get(&guest)).is_none_or(|run| run.memory.allocation.idle())
+        self.mirror.as_ref().and_then(|mirror| mirror.private.get(&guest)).is_none_or(|run| run.backing.memory.allocation.idle())
+    }
+
+    /// Only a guest mapping invalidation may replace a live mirror: every actual run must be
+    /// wholly invalidated, and no Driver work may still access its allocation.
+    pub fn can_invalidate_mirror(&self, guest: u64, bytes: u64) -> bool {
+        let Some(end) = guest.checked_add(bytes) else { return false };
+        if bytes == 0 || guest % va::MIRROR_PAGE_BYTES != 0 || bytes % va::MIRROR_PAGE_BYTES != 0 || guest < self.base() || end > self.end() {
+            return false;
+        }
+        let Some(mirror) = &self.mirror else { return false };
+        let lower = mirror.private.range(..=guest).next_back().map_or(guest, |(&start, _)| start);
+        mirror.private.range(lower..end).filter(|(&start, run)| start + run.bytes > guest)
+            .all(|(&start, run)| guest <= start && start + run.bytes <= end && run.backing.memory.allocation.idle_on(super::QueueKind::Driver))
+    }
+
+    /// Restores whole runs the guest has invalidated. Old guest submissions retain the old
+    /// allocations, but must no longer access these VAs. Ordinary RT promotion uses attach_mirror.
+    pub fn invalidate_mirror(&mut self, device: &mut Device, guest: u64, bytes: u64) -> Result<u64> {
+        if !Rc::ptr_eq(&self.reservation.inner.session, &device.session) {
+            return Err(Error::invalid("guest mirror belongs to another device"));
+        }
+        device.session.healthy()?;
+        if !self.can_invalidate_mirror(guest, bytes) {
+            return Err(Error::new(crate::ErrorKind::Busy, "mirror invalidation cuts a private run or Driver work still uses it"));
+        }
+        self.invalidate_mirror_pages(device, guest, bytes)
+    }
+
+    /// The caller proves that these exact host VAs are invalidated, including the retile
+    /// source-to-destination page closure. Older guest work may still read every page outside
+    /// this cut. Driver conversions must have retired, including uses through target sets.
+    pub fn can_invalidate_mirror_pages(&self, guest: u64, bytes: u64) -> bool {
+        let Some(end) = guest.checked_add(bytes) else { return false };
+        if bytes == 0 || guest % va::MIRROR_PAGE_BYTES != 0 || bytes % va::MIRROR_PAGE_BYTES != 0 || guest < self.base() || end > self.end() {
+            return false;
+        }
+        let Some(mirror) = &self.mirror else { return false };
+        let lower = mirror.private.range(..=guest).next_back().map_or(guest, |(&start, _)| start);
+        mirror.private.range(lower..end).filter(|(&start, run)| start + run.bytes > guest)
+            .all(|(_, run)| run.backing.memory.allocation.idle_on(super::QueueKind::Driver))
+    }
+
+    /// Restores only the invalidated pages. Prefix/suffix mappings keep the same allocation and
+    /// physical offsets; their old submissions need no wait and no command-stream changes.
+    pub fn invalidate_mirror_pages(&mut self, device: &mut Device, guest: u64, bytes: u64) -> Result<u64> {
+        if !Rc::ptr_eq(&self.reservation.inner.session, &device.session) {
+            return Err(Error::invalid("guest mirror belongs to another device"));
+        }
+        device.session.healthy()?;
+        if !self.can_invalidate_mirror_pages(guest, bytes) {
+            return Err(Error::new(ErrorKind::Busy, "mirror page invalidation is unaligned or Driver work still uses it"));
+        }
+        let end = guest + bytes;
+        let mirror = self.mirror.as_ref().expect("checked above");
+        let lower = mirror.private.range(..=guest).next_back().map_or(guest, |(&start, _)| start);
+        let starts: Vec<u64> = mirror.private.range(lower..end).filter(|(&start, run)| start + run.bytes > guest).map(|(&start, _)| start).collect();
+        let mut released = 0;
+        for start in starts {
+            let run = self.mirror.as_mut().expect("checked above").private.remove(&start).expect("listed above");
+            let stop = start + run.bytes;
+            let (cut_start, cut_end) = (guest.max(start), end.min(stop));
+            {
+                let private = &mut self.mirror.as_mut().expect("checked above").private;
+                if start < cut_start {
+                    private.insert(start, PrivateRun { bytes: cut_start - start, backing: run.backing.clone(), offset: run.offset });
+                }
+                if cut_end < stop {
+                    private.insert(cut_end, PrivateRun { bytes: stop - cut_end, backing: run.backing.clone(), offset: run.offset + cut_end - start });
+                }
+            }
+            if let Err(error) = self.restore_mirror(device, cut_start, cut_end - cut_start) {
+                // A prior piece may already have changed its PTE. Retain all physical backings
+                // and stop the device rather than pretending that reinserted metadata rolls back.
+                device.session.poison("partial mirror mapping failed after invalidation began");
+                return Err(error);
+            }
+            let count = cut_end - cut_start;
+            run.backing.mapped.set(run.backing.mapped.get() - count);
+            run.backing.paging.set(run.backing.paging.get().max(device.pending_paging));
+            released += count;
+        }
+        device.defer_paging();
+        self.reap_mirror_memory(device)?;
+        Ok(released)
+    }
+
+    /// Physical allocation bytes, counted once even when several fragments share a backing.
+    /// Unmapped backing storage is still charged while a GPU use or paging operation retains it.
+    pub fn mirror_physical_bytes(&self) -> u64 {
+        self.mirror.as_ref().map_or(0, |mirror| mirror.physical_bytes)
+    }
+
+    pub fn mirror_allocation_bytes(bytes: u64) -> u64 {
+        bytes.next_multiple_of(ALLOCATION_GRANULE)
+    }
+
+    /// Reclaims only already idle storage; it never waits for a guest queue or future producer.
+    pub fn reap_mirror_memory(&mut self, device: &mut Device) -> Result<()> {
+        device.session.healthy()?;
+        let Some(mirror) = &mut self.mirror else { return Ok(()) };
+        let paging = device.session.paging_fence.current();
+        mirror.backings.retain(|_, backing| {
+            let releasable = backing.mapped.get() == 0
+                && (backing.paging.get() == 0 || paging.is_some_and(|done| done >= backing.paging.get()))
+                && backing.memory.allocation.idle()
+                && Rc::strong_count(&backing.memory.allocation) == 1;
+            if releasable { mirror.physical_bytes -= backing.memory.size() as u64; }
+            !releasable
+        });
+        device.session.healthy()
     }
 
     /// The driver memory of the run that starts at `guest`.
     pub fn mirror_memory(&self, guest: u64) -> Option<&Buffer> {
-        self.mirror.as_ref()?.private.get(&guest).map(|run| &run.memory)
+        self.mirror.as_ref()?.private.get(&guest).map(|run| &run.backing.memory)
     }
 
     /// What a submission that reaches `[guest, guest + bytes)` through the mirror holds: the
@@ -552,7 +685,7 @@ impl GuestWindow {
         let end = guest.checked_add(bytes.max(1))?.next_multiple_of(va::MIRROR_PAGE_BYTES);
         let mut targets: Vec<&Buffer> = Vec::new();
         let lower = mirror.private.range(..=start).next_back().map_or(start, |(&at, _)| at);
-        targets.extend(mirror.private.range(lower..end).filter(|(&at, run)| at + run.bytes > start).map(|(_, run)| &run.memory));
+        targets.extend(mirror.private.range(lower..end).filter(|(&at, run)| at + run.bytes > start).map(|(_, run)| &run.backing.memory));
         for piece in self.mirror_pieces(start, end - start) {
             match piece {
                 MirrorPiece::Alias { backing, .. } => targets.push(self.backings.get(&backing)?),
@@ -597,8 +730,12 @@ impl Drop for GuestWindow {
     /// once this returns. If the GPU cannot be confirmed idle the device is quarantined and keeps
     /// them.
     fn drop(&mut self) {
-        let mirror_memory = self.mirror.iter().flat_map(|mirror| mirror.private.values().map(|run| &run.memory));
+        let mirror_memory = self.mirror.iter().flat_map(|mirror| mirror.backings.values().map(|backing| &backing.memory));
         if self.backings.values().chain(mirror_memory).any(|buffer| buffer.allocation.await_gpu().is_err()) {
+            return;
+        }
+        let paging = self.mirror.iter().flat_map(|mirror| mirror.backings.values()).map(|backing| backing.paging.get()).max().unwrap_or(0);
+        if paging != 0 && self.reservation.inner.session.wait_paging(paging).is_err() {
             return;
         }
         let _ = self.reservation.inner.free_now();

@@ -79,7 +79,7 @@ impl GuestRange {
         self.address + self.bytes
     }
 
-    fn intersection(self, other: Self) -> Option<Self> {
+    pub(crate) fn intersection(self, other: Self) -> Option<Self> {
         let start = self.address.max(other.address);
         let end = self.end().min(other.end());
         (start < end).then(|| Self::new(start, end - start))
@@ -332,6 +332,27 @@ pub trait ResidencyWindow {
     /// Checks the mirror's last GPU uses without blocking the submission thread.
     fn mirror_idle(&self, _guest: u64) -> bool { true }
 
+    /// Whether a guest invalidation covers every actual private run it meets, with no Driver
+    /// use outstanding. Guest uses alone do not block this mapping change.
+    fn mirror_can_invalidate(&self, _guest: u64, _bytes: u64) -> bool { false }
+
+    /// Restores whole private runs after rechecking mirror_can_invalidate. No guest queue wait.
+    fn mirror_invalidate(&mut self, _device: &mut Self::Device, _guest: u64, _bytes: u64) -> Result<u64> {
+        Err(Error::unsupported("the guest window cannot invalidate live mirror runs"))
+    }
+
+    /// Exact host-page cuts whose source/retile closure was checked by the caller. Backends
+    /// without independently retained physical fragments keep this operation disabled.
+    fn mirror_can_invalidate_pages(&self, _guest: u64, _bytes: u64) -> bool { false }
+    fn mirror_invalidate_pages(&mut self, _device: &mut Self::Device, _guest: u64, _bytes: u64) -> Result<u64> {
+        Err(Error::unsupported("this guest window cannot invalidate partial mirror pages"))
+    }
+    /// Actual physical storage, including unmapped storage retained by GPU or paging fences.
+    /// None preserves the existing mapped-byte accounting on other backends.
+    fn mirror_physical_bytes(&self) -> Option<u64> { None }
+    fn mirror_allocation_bytes(&self, bytes: u64) -> u64 { bytes }
+    fn reap_mirror_memory(&mut self, _device: &mut Self::Device) -> Result<()> { Ok(()) }
+
     /// The driver memory whose mirror starts at `guest`.
     fn mirror_memory(&self, _guest: u64) -> Option<&Self::Import> {
         None
@@ -363,9 +384,10 @@ pub struct MemoryInfo {
     pub window_end: u64,
     pub imported_bytes: u64,
     pub imports: u64,
-    /// Driver memory the mirror window maps in place of guest pages, which counts against the
-    /// import budget too, and its runs.
+    /// Actual driver allocation bytes, including unmapped storage whose fences have not retired.
     pub host_copy_bytes: u64,
+    /// Bytes currently mapped to driver storage; several fragments can share one allocation.
+    pub host_copy_mapped_bytes: u64,
     pub host_copies: u64,
     pub import_budget: u64,
     pub local: LocalMemory,
@@ -544,6 +566,7 @@ pub enum Retirement {
 enum Origin {
     Named(GuestRange),
     Computed,
+    Sparse(GuestRange),
 }
 
 /// The guest pages imported into one device's guest window (§9.1).
@@ -647,9 +670,16 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         self.cached.windows.clone()
     }
 
-    /// Bytes of driver memory the mirror window maps in place of guest pages.
+    /// Physical bytes retained for the mirror, counted once per allocation.
     pub fn host_copy_bytes(&self) -> u64 {
-        self.private_bytes
+        self.window.mirror_physical_bytes().unwrap_or(self.private_bytes)
+    }
+
+    pub fn host_copy_mapped_bytes(&self) -> u64 { self.private_bytes }
+
+    /// Releases only physical storage whose GPU and VM-update lifetimes have already ended.
+    pub fn reap_mirror_memory(&mut self, device: &mut W::Device) -> Result<()> {
+        self.window.reap_mirror_memory(device)
     }
 
     /// Runs of driver memory in the mirror window.
@@ -735,9 +765,7 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         if device.is_lost() {
             return Err(device_lost("no submission can be prepared"));
         }
-        let mapping_generation = self.memory()?.mapping_generation();
-        // A range whose imports went stays left out until AnyPS5 has changed its mapping.
-        self.retiring.retain(|entry| entry.released.is_none_or(|at| at == mapping_generation));
+        let mapping_generation = self.refresh_retirements()?;
         if reach.computed_addresses {
             if let Some(cached) = self.computed.as_ref().filter(|cached| cached.mapping_generation == mapping_generation && self.valid(cached)) {
                 let covered = reach.ranges.iter().all(|range| {
@@ -799,7 +827,7 @@ impl<W: ResidencyWindow> GuestResidency<W> {
                     .iter()
                     .map(|start| self.imports[start].bytes)
                     .sum::<u64>()
-                    + self.private_bytes;
+                    + self.host_copy_bytes();
                 if held + import.bytes > self.budget && held + gap.bytes <= self.budget {
                     import = gap;
                 }
@@ -962,6 +990,56 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         self.detach_span(device, owner, mirror_span(owner, va::MIRROR_PAGE_BYTES), reading)
     }
 
+    /// Exact imported intersections, without GPU calls or outward page rounding.
+    pub fn mapped_parts(&self, range: GuestRange) -> Vec<GuestRange> {
+        self.overlapping(range).into_iter().filter_map(|start| {
+            GuestRange::new(start, self.imports[&start].bytes).intersection(range)
+        }).collect()
+    }
+
+    /// Detaches only these live parts but retains the full image geometry as each run's owner.
+    /// On failure, removes this call's added owners and returns its newly made runs to aliases.
+    pub fn detach_mirror_parts(&mut self, device: &mut W::Device, owner: GuestRange, parts: &[GuestRange], reading: &[GuestRange]) -> Result<Vec<GuestRange>> {
+        self.check_inside(owner)?;
+        let mut spans: Vec<GuestRange> = Vec::new();
+        for &part in parts {
+            let end = part.address.checked_add(part.bytes).ok_or_else(|| Error::invalid("mirror part address overflows"))?;
+            if part.bytes == 0 || part.address < owner.address || end > owner.end() {
+                return Err(Error::invalid("a mirror part must lie inside its owner"));
+            }
+            spans.push(mirror_span(part, va::MIRROR_PAGE_BYTES));
+        }
+        spans.sort_unstable_by_key(|span| span.address);
+        let mut merged: Vec<GuestRange> = Vec::new();
+        for span in spans {
+            if let Some(last) = merged.last_mut().filter(|last| last.end() >= span.address) {
+                last.bytes = last.end().max(span.end()) - last.address;
+            } else { merged.push(span); }
+        }
+        let held_before: BTreeSet<u64> = merged.iter().flat_map(|&span| self.runs_overlapping(span))
+            .filter(|start| self.private[start].owners.contains(&owner)).collect();
+        // Every part belongs to this one pending conversion. Allocation for an early/later
+        // part must not evict another part's imported source before the caller can queue it.
+        let mut protected = reading.to_vec();
+        protected.push(owner);
+        let mut made = Vec::new();
+        for &span in &merged {
+            match self.detach_span(device, owner, span, &protected) {
+                Ok(new) => made.extend(new),
+                Err(error) => {
+                    for start in merged.iter().flat_map(|&span| self.runs_overlapping(span)).collect::<BTreeSet<_>>() {
+                        if !held_before.contains(&start) {
+                            self.private.get_mut(&start).expect("listed above").owners.retain(|held| *held != owner);
+                        }
+                    }
+                    for run in made { self.release_run(device, run.address)?; }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(made)
+    }
+
     fn detach_span(&mut self, device: &mut W::Device, owner: GuestRange, span: GuestRange, reading: &[GuestRange]) -> Result<Vec<GuestRange>> {
         if device.is_lost() {
             return Err(device_lost("no mirror memory can be made"));
@@ -976,7 +1054,8 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         }
         let mut made: Vec<GuestRange> = Vec::new();
         for gap in self.private_gaps(span) {
-            let result = self.make_room(device, gap.bytes, &keep).and_then(|()| {
+            let charge = self.window.mirror_allocation_bytes(gap.bytes);
+            let result = self.make_room(device, charge, &keep).and_then(|()| {
                 self.window.mirror_detach(device, gap.address, gap.bytes).map_err(|error| {
                     Error::new(error.kind, format!("mapping driver memory at the mirror of {gap} for guest range {owner} failed: {error}"))
                 })
@@ -1031,6 +1110,7 @@ impl<W: ResidencyWindow> GuestResidency<W> {
     /// range changed while it keeps its pages ([`Self::detach_mirror`] then adds what `new`
     /// reaches beyond them).
     pub fn transfer_mirror(&mut self, old: GuestRange, new: GuestRange) {
+        if old == new { return; }
         for start in self.runs_overlapping(mirror_span(old, va::MIRROR_PAGE_BYTES)) {
             let owners = &mut self.private.get_mut(&start).expect("listed above").owners;
             if owners.contains(&new) {
@@ -1043,6 +1123,72 @@ impl<W: ResidencyWindow> GuestResidency<W> {
 
     pub fn mirror_idle(&self, range: GuestRange) -> bool {
         self.runs_overlapping(mirror_span(range, va::MIRROR_PAGE_BYTES)).iter().all(|&start| self.window.mirror_idle(start))
+    }
+
+    /// True only when the invalidated guest pages contain every logical and physical mirror
+    /// run they meet, and Driver work no longer accesses those allocations.
+    pub fn can_invalidate_mirror(&self, range: GuestRange) -> bool {
+        let Some(end) = range.address.checked_add(range.bytes) else { return false };
+        if !self.window.mirror_can_invalidate(range.address, range.bytes) { return false; }
+        self.runs_overlapping(range).iter().all(|&start| {
+            let bytes = self.private[&start].bytes;
+            range.address <= start && start + bytes <= end && self.window.mirror_can_invalidate(start, bytes)
+        })
+    }
+
+    /// The guest guarantees no further access to these invalidated pages. Earlier guest
+    /// batches keep their conservative allocation references until their fences retire.
+    /// Partial runs and outstanding Driver work are refused without changing any mapping.
+    pub fn invalidate_mirror(&mut self, device: &mut W::Device, range: GuestRange) -> Result<u64> {
+        if device.is_lost() { return Err(device_lost("invalidating texture mirror runs")); }
+        if !self.can_invalidate_mirror(range) {
+            return Err(Error::new(ErrorKind::Busy, "mirror invalidation cuts a private run or Driver work still uses it"));
+        }
+        self.shared = None;
+        let mut released = 0;
+        for start in self.runs_overlapping(range) {
+            let bytes = self.private[&start].bytes;
+            self.window.mirror_invalidate(device, start, bytes)?;
+            self.private.remove(&start);
+            self.mirror_generation += 1;
+            self.private_bytes -= bytes;
+            released += bytes;
+        }
+        Ok(released)
+    }
+
+    /// Only the caller's proven-invalid host pages change mapping. Retained fragments keep
+    /// their full logical owners; ordinary promotion still requires all-queue idleness.
+    pub fn can_invalidate_mirror_pages(&self, range: GuestRange) -> bool {
+        range.address.checked_add(range.bytes).is_some()
+            && self.window.mirror_can_invalidate_pages(range.address, range.bytes)
+    }
+
+    pub fn invalidate_mirror_pages(&mut self, device: &mut W::Device, range: GuestRange) -> Result<u64> {
+        if device.is_lost() { return Err(device_lost("invalidating texture mirror pages")); }
+        if !self.can_invalidate_mirror_pages(range) {
+            return Err(Error::new(ErrorKind::Busy, "partial mirror invalidation is unsupported or Driver work still uses it"));
+        }
+        let starts = self.runs_overlapping(range);
+        // Backend preflight covers every actual physical fragment before any mapping changes.
+        self.window.mirror_invalidate_pages(device, range.address, range.bytes)?;
+        self.shared = None;
+        let mut released = 0;
+        for start in starts {
+            let run = self.private.remove(&start).expect("listed above");
+            let stop = start + run.bytes;
+            let (cut_start, cut_end) = (start.max(range.address), stop.min(range.end()));
+            if start < cut_start {
+                self.private.insert(start, PrivateRun { bytes: cut_start - start, owners: run.owners.clone() });
+            }
+            if cut_end < stop {
+                self.private.insert(cut_end, PrivateRun { bytes: stop - cut_end, owners: run.owners });
+            }
+            released += cut_end - cut_start;
+        }
+        self.private_bytes -= released;
+        if released != 0 { self.mirror_generation += 1; }
+        Ok(released)
     }
 
     /// Whether driver memory backs the mirror of all of `range`.
@@ -1257,7 +1403,8 @@ impl<W: ResidencyWindow> GuestResidency<W> {
             window_end: self.window.end(),
             imported_bytes: self.backing_bytes,
             imports: self.backings.len() as u64,
-            host_copy_bytes: self.private_bytes,
+            host_copy_bytes: self.host_copy_bytes(),
+            host_copy_mapped_bytes: self.private_bytes,
             host_copies: self.private.len() as u64,
             import_budget: self.budget,
             local: device.local_memory()?,
@@ -1447,6 +1594,12 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         !self.sparse_lost.is_empty()
     }
 
+    fn refresh_retirements(&mut self) -> Result<u64> {
+        let generation = self.memory()?.mapping_generation();
+        self.retiring.retain(|entry| entry.released.is_none_or(|at| at == generation));
+        Ok(generation)
+    }
+
     /// Imports again the parts of registered sparse ranges whose import a release took while they
     /// stayed resident (D150), `resident` giving the parts of a range that still are; the others
     /// are forgotten. A run of them is one import a window (D153), and a part AnyPS5 is still
@@ -1454,11 +1607,20 @@ impl<W: ResidencyWindow> GuestResidency<W> {
     pub fn bind_lost_sparse(&mut self, device: &mut W::Device, resident: impl Fn(GuestRange) -> Vec<GuestRange>) -> Result<Vec<GuestRange>> {
         let lost: Vec<GuestRange> = std::mem::take(&mut self.sparse_lost).into_iter().map(|(start, end)| GuestRange::new(start, end - start)).collect();
         let mut bound = Vec::new();
-        for range in lost {
-            for registered in self.sparse.overlaps(range) {
-                for part in resident(registered) {
-                    bound.extend(self.bind_sparse_runs(device, part)?);
+        for (index, &range) in lost.iter().enumerate() {
+            let outcome = (|| -> Result<()> {
+                for registered in self.sparse.overlaps(range) {
+                    for part in resident(registered) {
+                        bound.extend(self.bind_sparse_runs(device, part)?);
+                    }
                 }
+                Ok(())
+            })();
+            if let Err(error) = outcome {
+                // A failed run may follow successful ones. Keep this range and all those not
+                // visited yet; their next attempt skips imports that already succeeded.
+                for &pending in &lost[index..] { self.lose_sparse(pending); }
+                return Err(error);
             }
         }
         if !bound.is_empty() {
@@ -1532,7 +1694,8 @@ impl<W: ResidencyWindow> GuestResidency<W> {
         bytes: u64,
         keep: &BTreeSet<u64>,
     ) -> Result<()> {
-        while self.backing_bytes + self.private_bytes + bytes > self.budget {
+        self.window.reap_mirror_memory(device)?;
+        while self.backing_bytes + self.host_copy_bytes() + bytes > self.budget {
             self.settle_uses();
             if self.evict_backing(device)?.is_some() { continue; }
             let Some(start) = self.least_recently_used(device, keep) else {
@@ -1540,7 +1703,7 @@ impl<W: ResidencyWindow> GuestResidency<W> {
                     ErrorKind::System,
                     format!(
                         "import budget exhausted: 0x{bytes:x} more bytes do not fit the budget of 0x{:x} beside 0x{:x} bytes of imports the submission uses and 0x{:x} bytes of the mirror's driver memory",
-                        self.budget, self.backing_bytes, self.private_bytes
+                        self.budget, self.backing_bytes, self.host_copy_bytes()
                     ),
                 ));
             };
@@ -1596,7 +1759,7 @@ impl<W: ResidencyWindow> GuestResidency<W> {
     ) -> Result<u64> {
         let began = Instant::now();
         let alias = self.memory()?.map_import(import.address, import.bytes).map_err(|why| {
-            if why == ImportRefusal::NotGpuVisible && matches!(origin, Origin::Computed) {
+            if why == ImportRefusal::NotGpuVisible && matches!(origin, Origin::Computed | Origin::Sparse(_)) {
                 Error::new(ErrorKind::Busy, format!("guest mapping changed while preparing {import}"))
             } else {
                 refused(import, origin, why)
@@ -1745,6 +1908,7 @@ fn device_lost(what: &str) -> Error {
 fn refused(import: GuestRange, origin: Origin, why: ImportRefusal) -> Error {
     let reach = match origin {
         Origin::Named(range) => format!("the submission reaches guest range {range}"),
+        Origin::Sparse(range) => format!("the sparse mapping snapshot names guest range {range}"),
         Origin::Computed => {
             "a program computes addresses, so every GPU-visible guest allocation in the window must be imported".to_string()
         }

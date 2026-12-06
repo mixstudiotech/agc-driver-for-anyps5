@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "date": "2026-12-06",
+  "base_commit": "5a7b1002a06c9bce826cbdd9aa92a7567d87439c",
+  "files": {
+    "runtime/src/gpu/agc/frame.rs": "30c799d5ccae53b1a2d64d533e37295beb80280762c2e1e79df42a5e4e3f8a66",
+    "runtime/src/residency/mod.rs": "746e0a557ba51add1715a9ffdc3c29de3f688813290c4cefbd1a2de2a5cf46d3",
+    "runtime/src/residency/wddm.rs": "290ef9108ad50a175903f8dcc054ff43f21288cdc51f9333e7f6c19c99bd812f",
+    "runtime/src/backend/wddm/guest.rs": "18fb22ee83c95c6b2442178b3ec397dd23cab96460241cf456904d6a5cc029d4",
+    "runtime/src/backend/wddm/mod.rs": "6dbb1a3da9cc48e439d93e308f21717ed00191dafeaa7be5c9bee9b637b91982"
+  },
+  "scope": "Independent manually related models of mapping invalidation only; does not extend verify_simplifications.py or its 27 checks.",
+  "domain": {
+    "byte_set_bits": 16,
+    "abstract_page_bytes": 4,
+    "hardware_page_bytes": 4096,
+    "weak_targetsets": 2,
+    "preflight_groups": 3,
+    "fence_bits": 64,
+    "candidate_runs": "nonempty contiguous page-aligned intervals intersecting copy group; exact invalidation is an arbitrary byte union"
+  },
+  "assumptions": [
+    "Guest performs no further access to the exact invalidated bytes.",
+    "Known monitored-fence observations equal completed hardware work; unknown observations are conservative.",
+    "An upgraded TargetSet and GPU submission retain allocation references; standard Rc/Weak semantics hold.",
+    "Within preflight/apply no new Driver use is submitted by another writer; fence completion is monotone.",
+    "Native mapping/paging, hard errors and rollback, Rust arithmetic/iterators/FFI, weak memory and scheduling are outside these models."
+  ],
+  "source_correspondence": "Manual inspection plus structural anchors, not a Rust parser or compiler verification.",
+  "review_status": "Pinned implementation source reviewed by gpt-6.1-sol extra-high and confirmed frozen by the parent; SMT models remain manually related bounded abstractions, not implementation proofs.",
+  "source_review": "Exact-byte coverage version and backend/residency cross-review passed; hashes confirmed 2026-12-06 against fixed-runtime-ampr identity. Rebound WDDM mod.rs after two reviewed early IB-count guards outside mapping methods; removing only these two lines reproduces its prior pinned hash. Mapping implementation and model scope are unchanged; the KMD IB-count fix is not proved by these models. Rebound frame.rs for three read-only calls within its existing Busy/TRACE diagnostic branch; removing exactly these three lines reproduces the preceding pinned frame.rs hash. Independent gpt-6.1-sol review confirmed the layout printer does not modify mapped/owned/fence/report state. Partial invalidation safety or progress remains outside this model.",
+  "model_review": "Independent gpt-6.1-sol extra-high review passed for the bounded models: all 13 fresh replays agree, assumptions and selected branches are reachable. UNSAT check 5 only proves finite AND closure under assumed valid_i => applying_i; it does not establish fence monotonicity, single-writer scheduling, GPU progress or scene entry."
+}

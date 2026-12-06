@@ -20,3 +20,16 @@ fn the_target_pages_a_sync_looks_at_are_those_the_last_sync_did_not_have() {
     assert_eq!(pages(&new.not_in(&PageSpans::default())), pages(&new));
     assert!(PageSpans::default().not_in(&old).0.is_empty());
 }
+
+#[test]
+fn mapping_invalidation_coverage_does_not_round_partial_releases_outwards() {
+    let range = GuestRange::new(va::GUEST_WINDOW_BASE, PAGE);
+    let group = PageSpans::from_ranges([range]);
+    let invalidated = PageSpans::exact([GuestRange::new(range.address + 1, PAGE - 1)]);
+    assert_eq!(group.not_in(&invalidated).0, [GuestRange::new(range.address, 1)]);
+    let joined = PageSpans::exact([
+        GuestRange::new(range.address, 1),
+        GuestRange::new(range.address + 1, PAGE - 1),
+    ]);
+    assert!(group.not_in(&joined).0.is_empty(), "adjacent exact ranges together cover the page");
+}

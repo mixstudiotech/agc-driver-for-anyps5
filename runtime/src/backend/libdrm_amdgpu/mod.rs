@@ -594,25 +594,30 @@ enum Kind {
 /// that submission signals there.
 #[derive(Default)]
 struct QueueUses {
-    last: RefCell<Vec<(u32, u64)>>,
+    last: RefCell<Vec<(QueueKind, u32, u64)>>,
 }
 
 impl QueueUses {
-    fn mark(&self, timeline: u32, serial: u64) {
+    fn mark(&self, queue: QueueKind, timeline: u32, serial: u64) {
         let mut last = self.last.borrow_mut();
-        match last.iter_mut().find(|(known, _)| *known == timeline) {
-            Some(entry) => entry.1 = entry.1.max(serial),
-            None => last.push((timeline, serial)),
+        match last.iter_mut().find(|(_, known, _)| *known == timeline) {
+            Some(entry) => entry.2 = entry.2.max(serial),
+            None => last.push((queue, timeline, serial)),
         }
     }
 
     fn idle(&self, session: &Session) -> bool {
-        self.last.borrow().iter().all(|&(timeline, serial)| session.reached(timeline).is_ok_and(|point| point >= serial))
+        self.last.borrow().iter().all(|&(_, timeline, serial)| session.reached(timeline).is_ok_and(|point| point >= serial))
+    }
+
+    fn idle_on(&self, session: &Session, queue: QueueKind) -> bool {
+        self.last.borrow().iter().filter(|&&(kind, _, _)| kind == queue)
+            .all(|&(_, timeline, serial)| session.reached(timeline).is_ok_and(|point| point >= serial))
     }
 
     fn wait(&self, session: &Session) -> Result<()> {
         let last = self.last.borrow().clone();
-        for (timeline, serial) in last {
+        for (_, timeline, serial) in last {
             if !session.wait_point(timeline, serial, FENCE_TIMEOUT)? {
                 let message = format!("a buffer's submission {serial} did not complete within {FENCE_TIMEOUT:?}");
                 session.poison(&message);
@@ -690,6 +695,11 @@ impl Allocation {
     /// Whether no queued submission still uses this allocation. Never blocks.
     fn idle(&self) -> bool {
         self.uses.idle(&self.session) && self.sets.borrow().iter().filter_map(Weak::upgrade).all(|set| set.uses.idle(&self.session))
+    }
+
+    fn idle_on(&self, queue: QueueKind) -> bool {
+        self.uses.idle_on(&self.session, queue)
+            && self.sets.borrow().iter().filter_map(Weak::upgrade).all(|set| set.uses.idle_on(&self.session, queue))
     }
 
     /// Adds `set` to the sets this allocation is in, forgetting those already gone.
@@ -1113,12 +1123,12 @@ enum Held {
 impl Held {
     /// The submission that signals `serial` on `timeline` uses what this holds: one mark for a
     /// shared set, whatever its size.
-    fn mark(&self, timeline: u32, serial: u64) {
+    fn mark(&self, queue: QueueKind, timeline: u32, serial: u64) {
         match self {
-            Held::Listed(allocations) => allocations.iter().for_each(|allocation| allocation.uses.mark(timeline, serial)),
+            Held::Listed(allocations) => allocations.iter().for_each(|allocation| allocation.uses.mark(queue, timeline, serial)),
             Held::Shared { set, extra } => {
-                set.uses.mark(timeline, serial);
-                extra.iter().for_each(|allocation| allocation.uses.mark(timeline, serial));
+                set.uses.mark(queue, timeline, serial);
+                extra.iter().for_each(|allocation| allocation.uses.mark(queue, timeline, serial));
             }
         }
     }
@@ -1197,6 +1207,7 @@ impl IbRing {
 /// One queue: its amdgpu context, the submissions in flight on it and the IB memory they use.
 struct HwQueue {
     session: Rc<Session>,
+    kind: QueueKind,
     context: sys::AmdgpuContextHandle,
     ip_type: c_uint,
     id: u32,
@@ -1253,6 +1264,7 @@ impl HwQueue {
         let ip_type = if kind == QueueKind::Graphics { sys::AMDGPU_HW_IP_GFX } else { sys::AMDGPU_HW_IP_COMPUTE };
         let mut queue = Self {
             session: session.clone(),
+            kind,
             context,
             ip_type,
             id,
@@ -1432,7 +1444,7 @@ impl HwQueue {
             self.ring.commit(serial, start, at);
         }
         self.waits.clear();
-        held.mark(self.timeline, serial);
+        held.mark(self.kind, self.timeline, serial);
         self.in_flight.push_back(InFlight { serial, _ibs: ibs, _held: held, _list: own_list });
         self.submitted = serial;
         Ok(serial)

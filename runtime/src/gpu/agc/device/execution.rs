@@ -10,8 +10,11 @@ impl HostDevice {
         if !self.queues.device.available(queue) {
             return Ok(false);
         }
-        // The kernel takes 64 IBs: the preamble, the state the first main IB replays and a
-        // compute queue's first-batch state leave room for these.
+        // The verified WDDM KMD has eight IB slots. Reserve one for the preamble and one for
+        // first-batch state/main CP replay, retaining complete state setup at every batch boundary.
+        #[cfg(all(feature = "wddm", target_os = "windows"))]
+        const MAX_STUBS: usize = 6;
+        #[cfg(not(all(feature = "wddm", target_os = "windows")))]
         const MAX_STUBS: usize = 60;
         #[cfg_attr(not(feature = "capture"), allow(unused_mut))]
         let mut stubs: Vec<Stub> = self.hosts[&queue].next_stubs().take(MAX_STUBS).collect();
@@ -72,6 +75,9 @@ impl HostDevice {
             computed_addresses: true,
         })?;
         self.queues.residency.protect(&residents)?;
+        if !self.frame.flush_pending(&mut self.queues)? {
+            return Err(Error::new(ErrorKind::Busy, "native texture page conversion remains pending"));
+        }
         match self.frame.sync_rendered(&self.surfaces.rendered, &mut self.queues) {
             Ok(()) => {}
             // A batch on the GPU may be waiting in its IB for this one while it holds the texture
@@ -144,12 +150,12 @@ impl HostDevice {
             .shared_targets_with(&self.queues.device, &residents, &memory)
             .cloned()?;
         self.frame
-            .wait_for_textures(&mut self.queues.device, kind(queue))?;
+            .wait_for_textures(&mut self.queues.device, QueueKind::from(queue))?;
         if let Some(sample) = &mut profile_sample { sample.mark(2); }
         let mut submit = || {
             self.queues
                 .device
-                .queue_images_after(kind(queue), &preamble, &images, &targets)
+                .queue_images_after(QueueKind::from(queue), &preamble, &images, &targets)
         };
         let serial = if let Some(rings) = tessellation {
             self.tessellation.submit(rings, submit)?
@@ -161,13 +167,13 @@ impl HostDevice {
         if let Some(snapshot) = &mut self.snapshot {
             let (device, hosts, translator) = (&self.queues.device, &self.hosts, &self.programs.programs);
             let batch = || crate::gpu::agc::snapshot::file::Batch {
-                queue: kind(queue).into(),
+                queue: QueueKind::from(queue).into(),
                 serial,
                 preamble: preamble.clone(),
                 images: images.clone(),
                 stubs: stubs.iter().map(|stub| (stub.address, stub.dwords)).collect(),
                 flip,
-                completed: hosts.keys().map(|&host| (kind(host).into(), device.completed_on(kind(host)))).collect(),
+                completed: hosts.keys().map(|&host| (QueueKind::from(host).into(), device.completed_on(QueueKind::from(host)))).collect(),
                 buffers: Vec::new(),
             };
             snapshot.flushed(queue, stubs.len(), flip, batch, || translator.translations(), self.copies, &self.arena);

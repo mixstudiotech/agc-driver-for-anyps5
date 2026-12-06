@@ -207,7 +207,7 @@ impl DispatchStub {
             .blocks
             .iter()
             .filter(|b| b.dynamic_entry)
-            .filter_map(|b| Some((b.guest_pc, *block_start.get(&b.guest_pc)?)))
+            .filter_map(|b| Some((b.dispatch_pc.unwrap_or(b.guest_pc), *block_start.get(&b.guest_pc)?)))
             .collect();
         let relative = |host: usize| (4 * (host as i64 - anchor as i64)) as u32;
         let table_at = code.len();

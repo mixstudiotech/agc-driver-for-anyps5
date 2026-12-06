@@ -354,6 +354,9 @@ pub struct ShaderObject<'a> {
 
 /// A GPU target that owns device startup and shader-object translation.
 pub trait Target: Send + Sync {
+    /// Successfully compiled program variants, available without waiting for compilation.
+    fn compiled_shaders(&self) -> u64 { 0 }
+
     /// Translates a new shader object's program; the default leaves it as it is.
     fn shader_created(&self, shader: ShaderObject<'_>) -> Result<()> {
         let _ = shader;

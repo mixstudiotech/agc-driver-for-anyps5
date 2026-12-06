@@ -69,17 +69,10 @@ fn range_of(buffer: &Buffer) -> Result<arena::Range> {
     Ok(arena::Range { cpu, gpu: buffer.address(), bytes })
 }
 
-fn kind(queue: Queue) -> QueueKind {
-    match queue {
-        Queue::Graphics => QueueKind::Graphics,
-        Queue::Compute => QueueKind::Compute,
-        Queue::ComputeQueue(index) => QueueKind::ComputeQueue(index),
-    }
-}
-
 /// A release of guest memory AnyPS5 waits for ([`HostDevice::releases`]).
 struct PendingRelease {
     range: GuestRange,
+    sparse: bool,
     reply: SyncSender<bool>,
     since: Instant,
     /// Whether the diagnostic of a long wait went out.
@@ -91,8 +84,8 @@ struct PendingRelease {
 }
 
 impl PendingRelease {
-    fn new(range: GuestRange, reply: SyncSender<bool>) -> Self {
-        Self { range, reply, since: Instant::now(), reported: false, steps: 0, took: ReleaseTimes::default(), longest: std::time::Duration::ZERO }
+    fn new(range: GuestRange, sparse: bool, reply: SyncSender<bool>) -> Self {
+        Self { range, sparse, reply, since: Instant::now(), reported: false, steps: 0, took: ReleaseTimes::default(), longest: std::time::Duration::ZERO }
     }
 
     fn stepped(&mut self, times: ReleaseTimes) {
@@ -455,7 +448,7 @@ impl HostDevice {
         if !dry {
             // A frame that waits for a stub held back gets it (`FrameSnapshot::stalled`).
             let device = &self.queues.device;
-            let progress = self.hosts.keys().map(|&queue| device.completed_on(kind(queue))).sum::<u64>() + device.completed_on(QueueKind::Driver);
+            let progress = self.hosts.keys().map(|&queue| device.completed_on(QueueKind::from(queue))).sum::<u64>() + device.completed_on(QueueKind::Driver);
             snapshot.stalled(progress, Instant::now());
             return Ok(true);
         }
@@ -490,7 +483,7 @@ impl HostDevice {
                     file::QueueInit { queue: file::QueueId::Graphics, preamble: self.graphics.preamble().to_vec(), images: vec![pad(state)] }
                 }
                 compute => match self.compute.get(&compute) {
-                    Some(state) => file::QueueInit { queue: kind(compute).into(), preamble: state.preamble().to_vec(), images: vec![pad(state.first_batch().to_vec())] },
+                    Some(state) => file::QueueInit { queue: QueueKind::from(compute).into(), preamble: state.preamble().to_vec(), images: vec![pad(state.first_batch().to_vec())] },
                     None => continue,
                 },
             });
@@ -626,10 +619,7 @@ impl HostDevice {
             // bound gives the other queues their turn.
             for _ in 0..32 {
                 match self.flush(queue, now) {
-                    Ok(true) => {
-                        self.holds.remove(&queue);
-                        continue;
-                    }
+                    Ok(true) => continue,
                     Ok(false) => break,
                     Err(error) if error.kind == ErrorKind::Busy => {
                         self.held(queue, now, error.message);
@@ -870,7 +860,7 @@ impl HostDevice {
             crate::diag_flushed!("[agc] stalled: {line}");
         }
         for (&queue, host) in &self.hosts {
-            crate::diag_flushed!("[agc]   {}", host.report(self.queues.device.completed_on(kind(queue))));
+            crate::diag_flushed!("[agc]   {}", host.report(self.queues.device.completed_on(QueueKind::from(queue))));
         }
         for (queue, hold) in &self.holds {
             crate::diag_flushed!("[agc]   {queue:?}: waiting buffers held for {:?}: {}", now.saturating_duration_since(hold.since), hold.reason);
@@ -898,7 +888,7 @@ impl HostDevice {
         }
         let mut completed = false;
         for (&queue, host) in &mut self.hosts {
-            let done = self.queues.device.completed_on(kind(queue));
+            let done = self.queues.device.completed_on(QueueKind::from(queue));
             let retired = host.retire(done);
             if let Some(profile) = &mut self.profile { profile.retired(retired); }
             if retired != 0 {
@@ -914,56 +904,56 @@ impl HostDevice {
 
     /// One step of releasing what AnyPS5 is changing the mapping of at `range`
     /// ([`GuestResidency::release_retiring`]). A failed release is `Done` with nothing released.
-    fn release_step(&mut self, range: GuestRange) -> Retirement {
-        match self.queues.residency.release_retiring(&mut self.queues.device, range) {
-            Ok(Retirement::Done { released, times }) => {
-                self.surfaces.rendered.forget(range);
-                if let Err(error) = self.frame.forget(&mut self.queues, &[range]) {
-                    crate::diag!("[agc] texture release failed: {}", error.message);
-                    return Retirement::Done { released: 0, times };
-                }
-                Retirement::Done { released, times }
-            }
-            Ok(other) => other,
-            Err(error) => {
-                crate::diag!("[agc] import release failed: {}", error.message);
-                Retirement::Done { released: 0, times: None }
-            }
+    fn release_step(&mut self, range: GuestRange, sparse: bool) -> Result<Retirement> {
+        match self.frame.preflight_forget(&self.queues, &[range]) {
+            Ok(()) => {}
+            Err(error) if error.kind == ErrorKind::Busy => return Ok(Retirement::Held(error.message)),
+            Err(error) => return Err(error),
         }
+        let retirement = if sparse {
+            Retirement::Done { released: self.queues.residency.release_sparse(&mut self.queues.device, range)?, times: None }
+        } else {
+            self.queues.residency.release_retiring(&mut self.queues.device, range)?
+        };
+        if matches!(retirement, Retirement::Done { .. }) {
+            self.frame.forget(&mut self.queues, &[range])?;
+            self.surfaces.rendered.forget(range);
+        }
+        Ok(retirement)
     }
 
     /// The sum of the completed serials of the title's queues and the driver's: it moves whenever
     /// one of their batches finishes.
     fn completions(&self) -> u64 {
         let device = &self.queues.device;
-        self.hosts.keys().fold(device.completed_on(QueueKind::Driver), |sum, &queue| sum.wrapping_add(device.completed_on(kind(queue))))
+        self.hosts.keys().fold(device.completed_on(QueueKind::Driver), |sum, &queue| sum.wrapping_add(device.completed_on(QueueKind::from(queue))))
     }
 
     /// Goes on with the releases AnyPS5 waits for (D148), [`RELEASE_SLICE`] at a time, so that
     /// the device thread gets back to its queues between slices. A release still held only lets go
     /// when a batch finishes, so it is tried again then, and every [`RELEASE_RECHECK`] for the
     /// queues [`Self::completions`] leaves out.
-    fn retry_releases(&mut self) {
+    fn retry_releases(&mut self) -> Result<()> {
         if self.releases.is_empty() {
-            return;
+            return Ok(());
         }
         let completions = self.completions();
         let under_way = self.releases.iter().any(|pending| pending.steps != 0);
         if !under_way && completions == self.release_check.0 && self.release_check.1.elapsed() < RELEASE_RECHECK {
-            return;
+            return Ok(());
         }
         self.release_check = (completions, Instant::now());
-        self.step_releases();
+        self.step_releases()
     }
 
     /// Steps the pending releases in turn, each until it is done or held, for one
     /// [`RELEASE_SLICE`]: a step is one import's GPU mapping change and alias unmap.
-    fn step_releases(&mut self) {
+    fn step_releases(&mut self) -> Result<()> {
         let began = Instant::now();
         let mut index = 0;
         while index < self.releases.len() && began.elapsed() < RELEASE_SLICE {
             let range = self.releases[index].range;
-            match self.release_step(range) {
+            match self.release_step(range, self.releases[index].sparse)? {
                 Retirement::Done { released, times } => {
                     let mut pending = self.releases.swap_remove(index);
                     if let Some(times) = times {
@@ -982,6 +972,8 @@ impl HostDevice {
                 }
             }
         }
+        self.frame.set_releasing(self.releases.iter().map(|pending| pending.range));
+        Ok(())
     }
 
     /// Ends the memory waits among `waits` that are not over (D149): per dword or qword, the value
@@ -1031,9 +1023,10 @@ impl HostDevice {
             self.queues.device.check_async_health()?;
             if let Some(sample) = &mut sample { sample.mark(1); }
             self.retire();
-            self.retry_releases();
+            self.retry_releases()?;
             self.notice_stalls();
             if !self.draining()? {
+                self.frame.flush_pending(&mut self.queues)?;
                 self.frame.observe_image_writes(&mut self.queues)?;
                 if let Some(sample) = &mut sample { sample.mark(2); }
                 // A conversion it submits marks the driver's queue fed (`Device::feed_warm`).
@@ -1116,6 +1109,20 @@ impl HostDevice {
         }
         converted
     }
+
+    fn finish_driver(&mut self, serial: Result<Option<u64>>, reply: SyncSender<Result<()>>) -> Result<()> {
+        match serial {
+            Ok(Some(serial)) if self.queues.device.completed_on(QueueKind::Driver) < serial => {
+                self.driver_replies.push_back((serial, reply));
+            }
+            Ok(_) => { let _ = reply.send(Ok(())); }
+            Err(error) => {
+                let _ = reply.send(Err(Error::new(error.kind, error.message.clone())));
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An IB image padded to the 8-dword granule.
@@ -1192,7 +1199,7 @@ impl Engine for HostDevice {
         // One mapped AtomicU64 load, preferring the graphics queue's oldest batch.
         // This observation never changes cached completion or the receive interval.
         if let Some((queue, serial)) = front {
-            if let Some(done) = self.queues.device.sample_completed_on(kind(queue)) {
+            if let Some(done) = self.queues.device.sample_completed_on(QueueKind::from(queue)) {
                 state.fence_sampled = true;
                 state.fence_ready = done >= serial;
             }
@@ -1218,7 +1225,7 @@ impl Engine for HostDevice {
             let mut ready = false;
             for (&queue, host) in &self.hosts {
                 if let Some(serial) = host.front_serial() {
-                    let kind = kind(queue);
+                    let kind = QueueKind::from(queue);
                     ready |= notifications.arm(Some(queue), serial, device.sample_completed_on(kind), || {
                         device.notify_completion_on(kind, serial, wake.handle())
                     })?;
@@ -1254,30 +1261,13 @@ impl Engine for HostDevice {
         Ok(())
     }
 
-    fn release(&mut self, range: GuestRange, reply: SyncSender<bool>) {
+    fn release(&mut self, range: GuestRange, reply: SyncSender<bool>) -> Result<()> {
         // A request repeated after its answer timed out: nobody waits for the first one.
         self.releases.retain(|pending| pending.range != range);
-        if self.queues.residency.sparse_registered(range) {
-            // PRT pages go at once, without waiting for the batches before (D153).
-            let pending = PendingRelease::new(range, reply);
-            let released = match self.queues.residency.release_sparse(&mut self.queues.device, range) {
-                Ok(released) => {
-                    self.surfaces.rendered.forget(range);
-                    if let Err(error) = self.frame.forget(&mut self.queues, &[range]) {
-                        crate::diag!("[agc] texture release failed: {}", error.message);
-                    }
-                    released
-                }
-                Err(error) => {
-                    crate::diag!("[agc] sparse release of {range} failed: {}", error.message);
-                    0
-                }
-            };
-            pending.answer(released);
-            return;
-        }
-        self.releases.push(PendingRelease::new(range, reply));
-        self.step_releases();
+        let sparse = self.queues.residency.sparse_registered(range);
+        self.releases.push(PendingRelease::new(range, sparse, reply));
+        self.frame.set_releasing(self.releases.iter().map(|pending| pending.range));
+        self.step_releases()
     }
 
     fn wait_idle(&mut self) -> Result<()> {
@@ -1287,11 +1277,15 @@ impl Engine for HostDevice {
     fn synchronize(&mut self) -> Result<()> {
         let began = Instant::now();
         let synchronized = (|| {
-            let changed = self.sparse.synchronize(&mut self.queues, &*self.arena)?;
+            let changed = self.sparse.synchronize(&mut self.queues, &*self.arena, &mut self.frame)?;
             for &range in &changed {
                 self.surfaces.rendered.forget(range);
             }
-            self.frame.forget(&mut self.queues, &changed)
+            self.frame.refresh_mappings(&mut self.queues, &changed, self.surfaces.rendered)?;
+            if self.sparse.deferred {
+                return Err(Error::new(ErrorKind::Busy, "native sparse mapping or texture conversion remains pending"));
+            }
+            Ok(())
         })();
         self.step.synchronize += began.elapsed();
         synchronized
@@ -1307,7 +1301,7 @@ impl Engine for HostDevice {
             let mut batches = Vec::new();
             let mut waits = Vec::new();
             for (&queue, host) in &self.hosts {
-                for (serial, buffers) in host.on_gpu(self.queues.device.completed_on(kind(queue))) {
+                for (serial, buffers) in host.on_gpu(self.queues.device.completed_on(QueueKind::from(queue))) {
                     batches.push(format!("{queue:?} #{serial}"));
                     for stub in buffers {
                         Reach::walk(stub.address, stub.dwords, &mut access, |_, _| {}, |packet| waits.extend(MemoryWait::decode(packet)));
@@ -1380,7 +1374,7 @@ impl Engine for HostDevice {
     fn fail(&mut self, error: &Error) {
         crate::diag_flushed!("[agc] device execution failed: {}", error.message);
         for (&queue, host) in &self.hosts {
-            crate::diag!("[agc]   {}", host.report(self.queues.device.completed_on(kind(queue))));
+            crate::diag!("[agc]   {}", host.report(self.queues.device.completed_on(QueueKind::from(queue))));
         }
         crate::diag!(
             "[agc]   Driver: completed #{}, last texture conversion #{}, {} rinses waiting",
@@ -1412,46 +1406,17 @@ impl Engine for HostDevice {
             self.dump_render_targets();
         }
         let buffer = frame.buffer.map(|desc| self.shown(desc));
-        let serial = match self.convert(buffer, |display, device, source, targets| {
+        let serial = self.convert(buffer, |display, device, source, targets| {
             display.present_async(device, target, frame, source, targets)
-        }) {
-            Ok(serial) => serial,
-            Err(error) => {
-                let _ = reply.send(Err(Error::new(error.kind, error.message.clone())));
-                return Err(error);
-            }
-        };
-        if self.queues.device.completed_on(QueueKind::Driver) >= serial {
-            let _ = reply.send(Ok(()));
-        } else {
-            self.driver_replies.push_back((serial, reply));
-        }
-        Ok(())
+        }).map(Some);
+        self.finish_driver(serial, reply)
     }
 
     fn capture_overlay(&mut self, buffer: Option<DisplayBufferDesc>, reply: SyncSender<Result<()>>) -> Result<()> {
-        let serial = match self.convert(buffer, |display, device, source, targets| {
+        let serial = self.convert(buffer, |display, device, source, targets| {
             display.capture_overlay_async(device, source, targets)
-        }) {
-            Ok(serial) => serial,
-            Err(error) => {
-                let _ = reply.send(Err(Error::new(error.kind, error.message.clone())));
-                return Err(error);
-            }
-        };
-        match serial {
-            Some(serial) => {
-                        if self.queues.device.completed_on(QueueKind::Driver) >= serial {
-                    let _ = reply.send(Ok(()));
-                } else {
-                    self.driver_replies.push_back((serial, reply));
-                }
-            }
-            None => {
-                let _ = reply.send(Ok(()));
-            }
-        }
-        Ok(())
+        });
+        self.finish_driver(serial, reply)
     }
 }
 
@@ -1819,7 +1784,7 @@ impl SparseMappings {
     /// while they stayed resident. Unchanged ranges cost nothing; nothing changed costs one look
     /// at libc's generation. A part the GPU may still read is left as it was and tried again at
     /// the next synchronization. Returns the ranges whose memory changed.
-    fn synchronize(&mut self, queues: &mut LiveQueues, arena: &dyn GuestArena) -> Result<Vec<GuestRange>> {
+    fn synchronize(&mut self, queues: &mut LiveQueues, arena: &dyn GuestArena, frame: &mut FrameBoundary) -> Result<Vec<GuestRange>> {
         let (_, generation) = arena.sparse_ranges(&mut []);
         let mut changed = Vec::new();
         if !self.synchronized || self.deferred || generation != self.generation {
@@ -1827,8 +1792,16 @@ impl SparseMappings {
             let mut parts = Vec::new();
             let mut deferred = false;
             for (range, old, new) in Self::transitions(&self.applied, &latest) {
-                let done = old == new || Self::change(queues, range, old, new)?;
+                let ready = if old == new { true } else {
+                    match frame.preflight_forget(queues, &[range]) {
+                        Ok(()) => true,
+                        Err(error) if error.kind == ErrorKind::Busy => false,
+                        Err(error) => return Err(error),
+                    }
+                };
+                let done = old == new || (ready && Self::change(queues, range, old, new)?);
                 if old != new && done {
+                    frame.forget(queues, &[range])?;
                     changed.push(range);
                 }
                 deferred |= !done;
@@ -1846,6 +1819,7 @@ impl SparseMappings {
         }
         if queues.residency.sparse_lost() {
             changed.extend(queues.residency.bind_lost_sparse(&mut queues.device, |range| self.resident_parts(range))?);
+            self.deferred |= queues.residency.sparse_lost();
         }
         Ok(changed)
     }

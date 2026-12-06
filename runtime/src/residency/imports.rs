@@ -29,7 +29,10 @@ impl ImportCache {
 pub(super) type PhysicalPages = HashMap<(u64, ImportCache), (u64, u64)>;
 
 /// The physical pages of one guest binding, in guest address order.
-pub(super) struct ImportPages(Vec<(u64, ImportCache)>);
+pub(super) struct ImportPages {
+    pages: Vec<u64>,
+    cache: Vec<ImportCache>,
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum BackingRun {
@@ -42,36 +45,39 @@ impl ImportPages {
         if pages.len() as u64 * GUEST_PAGE_BYTES != range.bytes {
             return Err(Error::invalid("incomplete physical import page identities"));
         }
-        let mut pages: Vec<_> = pages.into_iter().map(|page| (page, ImportCache::Bypass)).collect();
+        let mut cache = vec![ImportCache::Bypass; pages.len()];
         for &(piece, policy) in policies {
             if let Some(piece) = range.intersection(piece) {
                 let first = ((page_ceil(piece.address) - range.address) / GUEST_PAGE_BYTES) as usize;
                 let stop = ((page_floor(piece.end()) - range.address) / GUEST_PAGE_BYTES) as usize;
                 if first < stop {
-                    for (_, cache) in &mut pages[first..stop] {
-                        *cache = policy;
-                    }
+                    cache[first..stop].fill(policy);
                 }
             }
         }
-        Ok(Self(pages))
+        Ok(Self { pages, cache })
     }
 
-    pub(super) fn len(&self) -> usize { self.0.len() }
+    pub(super) fn len(&self) -> usize { self.pages.len() }
+
+    fn page(&self, index: usize) -> (u64, ImportCache) {
+        (self.pages[index], self.cache[index])
+    }
 
     pub(super) fn uses_gl2(&self) -> bool {
-        self.0.iter().any(|&(_, cache)| cache.uses_gl2())
+        self.cache.iter().any(|cache| cache.uses_gl2())
     }
 
     pub(super) fn ids(&self, first: usize, stop: usize) -> Vec<u64> {
-        self.0[first..stop].iter().map(|&(page, _)| page).collect()
+        self.pages[first..stop].to_vec()
     }
 
     /// The backings to protect before making room, and how many more bytes must be pinned.
     pub(super) fn requirements(&self, physical: &PhysicalPages) -> (BTreeSet<u64>, u64) {
         let mut held = BTreeSet::new();
         let mut missing = HashSet::new();
-        for &page in &self.0 {
+        for index in 0..self.len() {
+            let page = self.page(index);
             if let Some(&(id, _)) = physical.get(&page) {
                 held.insert(id);
             } else {
@@ -84,18 +90,19 @@ impl ImportPages {
     /// Reuses consecutive pages of one backing, or imports up to the next policy change,
     /// already-imported page or repeated physical identity.
     pub(super) fn run(&self, first: usize, physical: &PhysicalPages) -> BackingRun {
-        let page = self.0[first];
+        let page = self.page(first);
         let mut stop = first + 1;
         if let Some(&(id, offset)) = physical.get(&page) {
             while stop < self.len()
-                && physical.get(&self.0[stop]) == Some(&(id, offset + (stop - first) as u64 * GUEST_PAGE_BYTES))
+                && physical.get(&self.page(stop)) == Some(&(id, offset + (stop - first) as u64 * GUEST_PAGE_BYTES))
             {
                 stop += 1;
             }
             BackingRun::Reuse { stop, id, offset }
         } else {
             let mut distinct = HashSet::from([page.0]);
-            while let Some(&next) = self.0.get(stop) {
+            while stop < self.len() {
+                let next = self.page(stop);
                 if next.1 != page.1 || physical.contains_key(&next) || !distinct.insert(next.0) {
                     break;
                 }

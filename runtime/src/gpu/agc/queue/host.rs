@@ -34,7 +34,11 @@ pub struct BatchPolicy {
 }
 
 impl BatchPolicy {
-    /// The kernel takes 64 IB entries in a submission; the preamble is one of them.
+    /// The verified WDDM KMD takes eight IBs; preamble and main state setup occupy two. Other
+    /// backends retain their existing admission policy, with flush applying its own final bound.
+    #[cfg(all(feature = "wddm", target_os = "windows"))]
+    pub const STANDARD: Self = Self { max_wait: Duration::from_micros(500), max_stubs: 6 };
+    #[cfg(not(all(feature = "wddm", target_os = "windows")))]
     pub const STANDARD: Self = Self { max_wait: Duration::from_micros(500), max_stubs: 63 };
 
     /// Whether `waiting` stubs, the oldest queued at `oldest`, go now while `running` batches of
@@ -52,15 +56,20 @@ impl BatchPolicy {
 #[derive(Clone, Debug)]
 struct Batch {
     serial: u64,
-    stubs: usize,
-    first: u64,
-    last: u64,
     /// The batch's game buffers: where a hung queue is, and the waits a process failure ends
     /// (D149).
     buffers: Vec<Stub>,
     /// When the kernel took it, and whether [`HostQueue::stalled`] has said that it stays.
     since: Instant,
     noticed: bool,
+}
+
+impl std::fmt::Display for Batch {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "#{} ({} buffers, 0x{:x}..0x{:x})",
+            self.serial, self.buffers.len(), self.buffers[0].address,
+            self.buffers.last().expect("nonempty host batch").address)
+    }
 }
 
 /// The stubs of one guest queue and its batches on the GPU.
@@ -135,10 +144,9 @@ impl HostQueue {
         if stubs == 0 || stubs > self.waiting.len() {
             return Err(Error::invalid("a host batch must carry waiting stubs"));
         }
-        let (first, last) = (self.waiting[0].address, self.waiting[stubs - 1].address);
         let buffers: Vec<Stub> = self.waiting.drain(..stubs).collect();
         self.oldest = (!self.waiting.is_empty()).then_some(now);
-        self.running.push_back(Batch { serial, stubs, first, last, buffers, since: sent, noticed: false });
+        self.running.push_back(Batch { serial, buffers, since: sent, noticed: false });
         self.started = true;
         Ok(())
     }
@@ -156,12 +164,8 @@ impl HostQueue {
         }
         batch.noticed = true;
         Some(format!(
-            "{:?}: batch #{} ({} buffers, 0x{:x}..0x{:x}) has been on the GPU for {:.1} s; {behind} batches behind it, {waiting} buffers waiting",
+            "{:?}: batch {batch} has been on the GPU for {:.1} s; {behind} batches behind it, {waiting} buffers waiting",
             self.queue,
-            batch.serial,
-            batch.stubs,
-            batch.first,
-            batch.last,
             age.as_secs_f64(),
         ))
     }
@@ -172,7 +176,7 @@ impl HostQueue {
         let running: Vec<String> = self
             .running
             .iter()
-            .map(|batch| format!("#{} ({} buffers, 0x{:x}..0x{:x})", batch.serial, batch.stubs, batch.first, batch.last))
+            .map(ToString::to_string)
             .collect();
         format!(
             "{:?}: completed #{completed}, on the GPU [{}], {} buffers waiting",

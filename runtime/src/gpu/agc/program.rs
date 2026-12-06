@@ -291,6 +291,7 @@ pub struct ProgramCache {
     code: Bump,
     memory: Arc<dyn GuestMemoryReader + Send + Sync>,
     translator: Mutex<Translator>,
+    compiled: AtomicU64,
     /// Guest dwords of the programs placed, for the usage line.
     guest_dwords: std::sync::atomic::AtomicU64,
     /// Since the last usage line: nanoseconds the title's threads spent translating, all of it
@@ -318,7 +319,13 @@ impl ProgramCache {
 
     pub fn new(targets: TranslationTargets, code: Bump, memory: Arc<dyn GuestMemoryReader + Send + Sync>) -> crate::Result<Self> {
         let link_owners = (0..super::link_requests::LinkRequests::CELLS).map(|_| AtomicU64::new(0)).collect();
-        Ok(Self { targets, code, memory, translator: Mutex::default(), guest_dwords: Default::default(), translating_nanos: AtomicU64::new(0), waiting_nanos: AtomicU64::new(0), link_owners, link_count: AtomicU32::new(0) })
+        Ok(Self { targets, code, memory, translator: Mutex::default(), compiled: AtomicU64::new(0), guest_dwords: Default::default(), translating_nanos: AtomicU64::new(0), waiting_nanos: AtomicU64::new(0), link_owners, link_count: AtomicU32::new(0) })
+    }
+
+    /// Successful program variants placed in this cache, including runtime kernels. Cache hits
+    /// and failed translations do not count. Reading progress never takes the translator lock.
+    pub fn compiled_shaders(&self) -> u64 {
+        self.compiled.load(Ordering::Relaxed)
     }
 
     /// RADV's valid null pixel program, translated: what a guest SPI_SHADER_PGM_LO_PS of 0
@@ -579,7 +586,20 @@ impl ProgramCache {
             }
             compiled => compiled,
         }
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            Self::keep(request.guest_address, words, "refused");
+            if let Some(directory) = std::env::var_os("APS5_TRACE_DIR") {
+                let stem = std::path::PathBuf::from(directory).join(format!("refused-program-{:x}", request.guest_address));
+                let metadata = format!("guest=0x{:x}\nerror={error}\nrequest={request:#?}\ninterface={interface:#?}\noptions={options:#?}\nregions={:?}\nsecond_half={:?}\n", request.guest_address, used.regions.iter().map(|(address, words)| (*address, words.len())).collect::<Vec<_>>(), used.second_half);
+                if let Err(failure) = std::fs::write(stem.with_extension("txt"), metadata) {
+                    crate::diag!("[agc] failed translation metadata was not kept: {failure}");
+                }
+                for (address, words) in &used.regions {
+                    Self::keep(*address, words, "linked");
+                }
+            }
+            error.to_string()
+        })?;
         if link::coverage(&artifact.external_targets, &request.link, &used) != artifact.external_targets.len() {
             // A jump to another program through user data is not linked; the
             // translation's dispatch stub reports it when a wave takes it.
@@ -657,6 +677,7 @@ impl ProgramCache {
             });
         }
         translator.cache.insert(key, program.clone());
+        self.compiled.fetch_add(1, Ordering::Relaxed);
         let cache = &translator.cache;
         let guest = self.guest_dwords.fetch_add(words.len() as u64, Ordering::Relaxed) + words.len() as u64;
         if cache.len() % Self::USAGE_EVERY == 0 {
@@ -672,6 +693,10 @@ impl ProgramCache {
 /// The host renders with the title's DCC and HTILE (D111, D112): a T# that names either keeps
 /// it, in the translated programs and in the report table's converted part alike.
 pub const NATIVE_DCC: bool = true;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/gpu/agc/program_progress.rs"]
+mod progress_tests;
 
 /// How the guest's unfused multiply-adds (`v_mad_f32`, `v_mac_f32`, `v_madak`/`v_madmk`)
 /// translate: as one FMA, which rounds once (D129), or with `APS5_AGC_PRECISION=exact` as the

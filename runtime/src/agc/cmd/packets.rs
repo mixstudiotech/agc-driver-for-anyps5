@@ -1,6 +1,7 @@
 //! Direct host PM4 for commands whose payload is not a SET or LOAD register table (PLAN §5.2).
 
 use super::{CpParameter, DeviceConstants, DisplaySlot, HostGeneration, InterruptBlock};
+use super::view::AcquireLayout;
 use crate::agc::header;
 use crate::agc::target::{DmaEnd, Draw, DrawModifier, MarkerKind, Notice, Op, Queue, ReleaseData};
 use crate::amd::defs::{
@@ -450,7 +451,8 @@ impl HostPackets<'_> {
     /// Gfx11 removed those actions from ACQUIRE_MEM. RADV `ac_gfx10_emit_barrier` and PAL
     /// `BuildAcquireMemInternal` release a flush timestamp event that also carries the cache
     /// actions, then wait for it in PWS form and invalidate the instruction cache there: 16
-    /// dwords, 18 for a colour-only flush on gfx11. GetSize reports the length (D72). The
+    /// dwords, 18 for a colour-only flush on gfx11, after a four-dword compound prefix.
+    /// GetSize reports the complete length (D72). The
     /// fixed-capacity RingBuffer tail only carries a GL2 writeback acquire (`docs/sdk-audit.md`).
     fn flush_render_backends(
         &self,
@@ -473,7 +475,9 @@ impl HostPackets<'_> {
         } else {
             event::FLUSH_AND_INV_DB_DATA_TS
         };
-        if gfx11 && flush == event::FLUSH_AND_INV_CB_DATA_TS {
+        let metadata = gfx11 && flush == event::FLUSH_AND_INV_CB_DATA_TS;
+        out.append(&AcquireLayout::new(metadata).prefix()?)?;
+        if metadata {
             out.event_write(event::FLUSH_AND_INV_CB_META, 0)?;
         }
         let gcr = self.cache_actions(G::SEQ.set(gcr, 1));
@@ -1264,9 +1268,10 @@ impl HostPackets<'_> {
     ) -> Result<()> {
         use pfp::DMA_DATA as D;
         use D::enums::{dst_sel as Dst, src_sel as Src};
-        // Mesa's gfx11+ CP DMA chunk limit is smaller than the packet's byte-count field.
-        if bytes > 32767 {
-            return Err(Error::unsupported("this copy exceeds a single gfx11 DMA_DATA packet"));
+        // PAL's BuildDmaData uses this 26-bit field. RADV's smaller chunk size is a
+        // command-stream policy, not the size of a patchable AGC DMA_DATA command.
+        if bytes > D::BYTE_COUNT.field.get(u32::MAX) {
+            return Err(Error::invalid("DMA_DATA size exceeds its byte-count field"));
         }
         let pfp = Self::use_pfp(queue, pfp)?;
         let policy = Self::title_policy(
@@ -1323,7 +1328,9 @@ impl HostPackets<'_> {
     /// A GDS offset expressed in `unit` bytes, as a VA in the emulated GDS buffer.
     fn gds_address(&self, offset: u64, bytes: u32, unit: u64) -> Result<u64> {
         const GDS_BYTES: u64 = 0x20000;
-        if self.consts.gds == 0 || offset > (GDS_BYTES - u64::from(bytes)) / unit {
+        let remaining = GDS_BYTES.checked_sub(u64::from(bytes))
+            .ok_or_else(|| Error::invalid("GDS access exceeds the host GDS buffer"))?;
+        if self.consts.gds == 0 || offset > remaining / unit {
             return Err(Error::invalid("GDS access exceeds the host GDS buffer"));
         }
         Ok(self.consts.gds + offset * unit)

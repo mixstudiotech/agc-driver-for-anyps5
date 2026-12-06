@@ -108,11 +108,7 @@ fn open_windows(
 impl ResidencyDevice for Device {
     fn completed(&mut self, queue: Queue) -> u64 {
         self.poll();
-        self.completed_on(match queue {
-            Queue::Graphics => QueueKind::Graphics,
-            Queue::Compute => QueueKind::Compute,
-            Queue::ComputeQueue(index) => QueueKind::ComputeQueue(index),
-        })
+        self.completed_on(QueueKind::from(queue))
     }
 
     fn wait_idle(&mut self) -> Result<()> {
@@ -227,6 +223,22 @@ impl ResidencyWindow for WddmWindow {
     }
 
     fn mirror_idle(&self, guest: u64) -> bool { self.window.mirror_idle(guest) }
+
+    fn mirror_can_invalidate(&self, guest: u64, bytes: u64) -> bool { self.window.can_invalidate_mirror(guest, bytes) }
+
+    fn mirror_invalidate(&mut self, device: &mut Device, guest: u64, bytes: u64) -> Result<u64> {
+        self.window.invalidate_mirror(device, guest, bytes)
+    }
+
+    fn mirror_can_invalidate_pages(&self, guest: u64, bytes: u64) -> bool { self.window.can_invalidate_mirror_pages(guest, bytes) }
+
+    fn mirror_invalidate_pages(&mut self, device: &mut Device, guest: u64, bytes: u64) -> Result<u64> {
+        self.window.invalidate_mirror_pages(device, guest, bytes)
+    }
+
+    fn mirror_physical_bytes(&self) -> Option<u64> { Some(self.window.mirror_physical_bytes()) }
+    fn mirror_allocation_bytes(&self, bytes: u64) -> u64 { GuestWindow::mirror_allocation_bytes(bytes) }
+    fn reap_mirror_memory(&mut self, device: &mut Device) -> Result<()> { self.window.reap_mirror_memory(device) }
 
     fn mirror_memory(&self, guest: u64) -> Option<&Buffer> {
         self.window.mirror_memory(guest)

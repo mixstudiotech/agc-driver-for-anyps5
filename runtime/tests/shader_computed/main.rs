@@ -100,3 +100,23 @@ fn high_pressure_computed_dispatch_translates_for_every_target() {
         }
     }
 }
+
+mod high_pressure;
+
+#[test]
+fn dispatch_borrows_stay_below_persistent_registers() {
+    for guest in 0..=106 {
+        for reservation in [0, 2, 8, 24, 80] {
+            for count in [4, 8] {
+                let mut registers = allocator(guest);
+                let _ = registers.reserve_sgprs(reservation);
+                let owned = registers.translation_sgprs();
+                if let Some(first) = registers.borrow_sgprs(count) {
+                    assert_eq!(first % 2, 0);
+                    assert!(u16::from(first) + u16::from(count) <= 106);
+                    assert!(u16::from(first) + u16::from(count) <= owned.start);
+                }
+            }
+        }
+    }
+}

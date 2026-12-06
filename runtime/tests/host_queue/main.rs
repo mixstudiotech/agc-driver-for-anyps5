@@ -60,6 +60,10 @@ fn stubs_chain_to_the_game_buffers_and_retire_by_serial() {
         assert_eq!(image[7] & (1 << 20 | 1 << 23), 1 << 20 | 1 << 23);
     }
     graphics.submitted(2, 5, now, now).unwrap();
+    assert_eq!(graphics.report(0), "Graphics: completed #0, on the GPU [#5 (2 buffers, 0x200000000..0x200001000)], 1 buffers waiting");
+    assert_eq!(graphics.stalled(now + Duration::from_secs(2), Duration::from_secs(1)).unwrap(),
+        "Graphics: batch #5 (2 buffers, 0x200000000..0x200001000) has been on the GPU for 2.0 s; 0 batches behind it, 1 buffers waiting");
+    assert!(graphics.stalled(now + Duration::from_secs(3), Duration::from_secs(1)).is_none());
     assert!(!graphics.first() && graphics.running());
     assert_eq!(graphics.images(&packets).unwrap().len(), 1, "one stub still waits");
     assert_eq!(graphics.retire(4), 0);

@@ -1,5 +1,7 @@
 //! Word-level tests for the no-record encoder. Addresses are literals; no GPU is opened.
 
+mod dma;
+
 use agcdrv::agc::cmd::{packets::HostPackets, CpParameter, DeviceConstants, DisplaySlot, HostGeneration};
 use agcdrv::agc::target::{DmaEnd, Draw, DrawModifier, MarkerKind, Notice, Op, Queue, ReleaseData};
 use agcdrv::ir::RegisterBank;
@@ -771,12 +773,12 @@ fn render_backend_flush_acquire() {
     let release = |event: u32| [0xc006_4900, 0x8060_0500 | event, 0, 0, 0, 0, 0, 0];
     let wait = [0xc006_5800, 0x0002_2000, 0xffff_ffff, 0x01ff_ffff, 0, 0, 0x8000_0000, 0];
     // Colour only: FLUSH_AND_INV_CB_META first, then FLUSH_AND_INV_CB_DATA_TS.
-    let mut cb = vec![0xc000_4600, 0x2e];
+    let mut cb = vec![0xc002_1080, 0x4143_5131, 1, 22, 0xc000_4600, 0x2e];
     cb.extend(release(0x2d));
     cb.extend(wait);
     assert_eq!(encode(&host, Queue::Graphics, acquire(true, 1 << 25)), cb);
     // Depth, alone or with colour: CACHE_FLUSH_AND_INV_TS_EVENT (gfx11 cannot flush DB meta alone).
-    let both: Vec<u32> = release(0x14).into_iter().chain(wait).collect();
+    let both: Vec<u32> = [0xc002_1080, 0x4143_5131, 0, 20].into_iter().chain(release(0x14)).chain(wait).collect();
     assert_eq!(encode(&host, Queue::Graphics, acquire(true, 1 << 26)), both);
     assert_eq!(encode(&host, Queue::Graphics, acquire(true, 3 << 25)), both);
 }

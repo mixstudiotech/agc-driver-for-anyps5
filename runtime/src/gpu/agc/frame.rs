@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 struct Converted {
     texture: TextureCopy,
     generation: Option<u64>,
+    dirty: PageSpans,
     /// The write watch found a rewrite. A new descriptor can arrive after this frame.
     rewritten: bool,
     /// Only hashes installed by this copy. Their total count is bounded by the known table.
@@ -62,6 +63,7 @@ pub struct FrameBoundary {
     reports: ImageReports,
     kernel: TextureKernel,
     converted: BTreeMap<u64, Converted>,
+    copy_spans: BTreeMap<u64, (u64, u64)>,
     rendered_generation: u64,
     render_targets: PageSpans,
     /// Read marks of render targets and of views over their memory, by base. They stay while
@@ -93,6 +95,7 @@ pub struct FrameBoundary {
     image_writes: bool,
     trace_image_writes: bool,
     clean_check: Option<CleanCheck>,
+    releasing: PageSpans,
     /// Copies whose range changed since the last [`Self::sync_rendered`] (grown with their
     /// mappings, or taken over by a rewritten view): their new pages were not checked against the
     /// render targets.
@@ -136,6 +139,7 @@ impl FrameBoundary {
             reports,
             kernel: TextureKernel::new(device, isa)?,
             converted: BTreeMap::new(),
+            copy_spans: BTreeMap::new(),
             rendered_generation: 0,
             render_targets: PageSpans::default(),
             known_rendered: BTreeMap::new(),
@@ -152,6 +156,7 @@ impl FrameBoundary {
             image_writes: std::env::var("APS5_AGC_IMAGE_WRITES").as_deref() != Ok("0"),
             trace_image_writes: std::env::var("APS5_AGC_TRACE_IMAGE_WRITES").as_deref() == Ok("1"),
             clean_check: None,
+            releasing: PageSpans::default(),
             reshaped: Vec::new(),
             written_since_sync: Vec::new(),
             retired: BTreeSet::new(),
@@ -358,20 +363,34 @@ impl FrameBoundary {
             for (&base, entry) in &mut self.converted {
                 // A retired copy is checked when a report brings it back.
                 if self.written.contains_key(&base) || self.retired.contains(&base) { continue; }
-                let range = entry.texture.range;
+                let live = &entry.texture.live;
+                if live.0.is_empty() { continue; }
                 let tracked = entry
                     .generation
                     .filter(|&generation| generation != 0)
-                    .filter(|_| queues.residency.mirror_detached(range));
+                    .filter(|_| live.0.iter().all(|&part| queues.residency.mirror_detached(part)));
                 if let Some(generation) = tracked {
-                    if queues
-                        .residency
-                        .unchanged_since(range.address, range.bytes, generation)?
-                    {
-                        all_clean &= queues.residency.is_range_clean(range.address, range.bytes);
+                    let written = match queues.residency.written_since(&live.0, generation)? {
+                        Some((next, written)) => {
+                            entry.generation = Some(next);
+                            PageSpans::exact(written)
+                        }
+                        None => {
+                            let mut changed = Vec::new();
+                            for &part in &live.0 {
+                                if !queues.residency.unchanged_since(part.address, part.bytes, generation)? { changed.push(part); }
+                            }
+                            PageSpans::exact(changed)
+                        }
+                    };
+                    if !written.0.is_empty() {
+                        entry.rewritten = true;
+                        entry.dirty.extend(&entry.texture.dirty_pages(&written));
+                    }
+                    if entry.dirty.0.is_empty() {
+                        all_clean &= live.0.iter().all(|part| queues.residency.is_range_clean(part.address, part.bytes));
                         continue;
                     }
-                    entry.rewritten = true;
                 }
                 all_clean = false;
                 refresh.insert(base, tracked.is_some());
@@ -421,8 +440,12 @@ impl FrameBoundary {
                     }
                 };
                 self.stats.grown += 1;
+                let added = grown.live.not_in(&entry.texture.live);
                 queues.residency.transfer_mirror(entry.texture.range, grown.range);
-                self.converted.get_mut(&base).expect("listed above").texture = grown;
+                let entry = self.converted.get_mut(&base).expect("listed above");
+                entry.dirty = entry.dirty.intersection(&grown.live);
+                entry.dirty.extend(&added);
+                self.replace_texture(base, grown);
                 self.clean_check = None;
                 self.reshaped.push(base);
                 refresh.entry(base).or_insert(false);
@@ -488,11 +511,20 @@ impl FrameBoundary {
                 continue;
             }
             let base = range.address;
+            if self.converted.get(&base).is_some_and(|entry| entry.texture.live.0.is_empty()) {
+                self.remove_copy(base);
+                self.retired.remove(&base);
+            }
             if self.converted.contains_key(&base) {
                 // Its memory is read: the copy is in use.
                 self.note_use(queues, base, flips, &mut refresh)?;
             }
             if let Some(entry) = self.converted.get(&base) {
+                if !entry.texture.covers(&texture)
+                    && !texture.live.0.iter().any(|&part| entry.texture.live.overlaps(part))
+                {
+                    return Err(Error::unsupported("distinct live sparse texture layouts sharing one base require separate native views"));
+                }
                 if entry.texture.covers(&texture) {
                     self.stats.left(Reported::Copied);
                     marks.push((base, hash, words));
@@ -503,7 +535,10 @@ impl FrameBoundary {
                     let old = entry.texture.range;
                     self.merge_copies(queues, &layers, range, &mut refresh, &mut discovered);
                     queues.residency.transfer_mirror(old, range);
-                    self.converted.get_mut(&base).expect("found above").texture = texture;
+                    let entry = self.converted.get_mut(&base).expect("found above");
+                    entry.dirty = entry.dirty.intersection(&texture.live);
+                    entry.dirty.extend(&texture.live.not_in(&entry.texture.live));
+                    self.replace_texture(base, texture);
                     self.clean_check = None;
                     self.reshaped.push(base);
                     refresh.entry(base).or_insert(false);
@@ -582,74 +617,26 @@ impl FrameBoundary {
                 Converted {
                     texture,
                     generation: None,
+                    dirty: PageSpans::default(),
                     rewritten: false,
                     known: Vec::new(),
                     reported: flips,
                     probed: None,
                 },
             );
+            self.index_copy(base);
             self.clean_check = None;
             discovered.push(base);
             marks.push((base, hash, words));
         }
 
-        let serial = if refresh.is_empty() && discovered.is_empty() {
-            None
-        } else {
-            self.clean_check = None;
-            let mut batch = ConversionBatch::new()?;
-            let mut reconverted = 0;
-            let mut taken = Vec::new();
-            for (base, written) in refresh
-                .into_iter()
-                .chain(discovered.into_iter().map(|base| (base, false)))
-            {
-                let entry = self.converted.get_mut(&base).expect("planned texture copy");
-                entry.generation = None;
-                if batch.convert(queues, &self.kernel, &entry.texture)? {
-                    reconverted += u64::from(written);
-                    taken.push(PageSpans::pages(entry.texture.range));
-                } else {
-                    for hash in entry.known.drain(..) {
-                        self.reports.forget(hash);
-                    }
-                    super::service_trace(format_args!("texture copy deferred: {} of guest memory is not all mapped ({})",
-                        entry.texture.range, queues.residency.describe_address(entry.texture.range.address)));
-                    let pages = PageSpans::pages(entry.texture.range);
-                    if let Some(gap) = queues.residency.first_gap(pages) {
-                        super::state_report_once(&format!("frame boundary: no copy of the texture at {} ({}): {} at +0x{:x} has no import ({})",
-                            entry.texture.range, entry.texture.describe(), gap, gap.address - pages.address, queues.residency.describe_address(gap.address)), 71);
-                    }
-                    uncopied.push(base);
-                    if !queues.residency.mirror_detached(entry.texture.range) {
-                        self.converted.remove(&base);
-                        self.retired.remove(&base);
-                    }
-                }
-            }
-
-            self.drop_marks_under(&taken);
-            let serial = batch.submit(queues, &self.kernel, self.reports.buffer())?;
-            if let Some(serial) = serial {
-                self.conversion_serial = serial;
-                self.waited.clear();
-                self.stats.converted += batch.sources.len() as u64;
-                for (source, generation) in batch.sources.into_iter().zip(batch.generations) {
-                    self.converted
-                        .get_mut(&source.address)
-                        .expect("a queued texture")
-                        .generation = Some(generation);
-                }
-                self.stats.bytes += batch.bytes;
-                self.stats.reconverted += reconverted;
-            }
-            serial
-        };
+        let work: Vec<_> = refresh.into_iter().chain(discovered.into_iter().map(|base| (base, false))).collect();
+        let serial = self.convert_copies(queues, &work, &mut uncopied)?;
         for (base, hash, words) in marks {
             if let Some(entry) = self
                 .converted
                 .get_mut(&base)
-                .filter(|entry| entry.generation.is_some())
+                .filter(|entry| entry.generation.is_some() && entry.dirty.0.is_empty() && !entry.texture.live.0.is_empty())
             {
                 if self.reports.remember(&words) {
                     entry.known.push(hash);
@@ -687,6 +674,59 @@ impl FrameBoundary {
         Ok(serial)
     }
 
+    fn convert_copies(&mut self, queues: &mut LiveQueues, work: &[(u64, bool)], uncopied: &mut Vec<u64>) -> Result<Option<u64>> {
+        if work.is_empty() { return Ok(None); }
+        self.clean_check = None;
+        let mut batch = ConversionBatch::new()?;
+        let mut reconverted = 0;
+        let mut taken = Vec::new();
+        for (base, written) in work.iter().copied()
+        {
+            let entry = self.converted.get_mut(&base).expect("planned texture copy");
+            if self.releasing.overlaps(PageSpans::pages(entry.texture.extent)) { continue; }
+            if entry.dirty.0.is_empty() { entry.dirty = entry.texture.live.clone(); }
+            let dirty = if entry.dirty.0.is_empty() { entry.texture.live.clone() } else { entry.dirty.clone() };
+            if batch.convert(queues, &self.kernel, &entry.texture, &dirty)? {
+                reconverted += u64::from(written);
+                taken.extend(dirty.0.iter().map(|&part| PageSpans::pages(part)));
+            } else {
+                for hash in entry.known.drain(..) {
+                    self.reports.forget(hash);
+                }
+                super::service_trace(format_args!("texture copy deferred: {} of guest memory is not all mapped ({})",
+                    entry.texture.range, queues.residency.describe_address(entry.texture.range.address)));
+                let pages = PageSpans::pages(entry.texture.range);
+                if let Some(gap) = queues.residency.first_gap(pages) {
+                    super::state_report_once(&format!("frame boundary: no copy of the texture at {} ({}): {} at +0x{:x} has no import ({})",
+                        entry.texture.range, entry.texture.describe(), gap, gap.address - pages.address, queues.residency.describe_address(gap.address)), 71);
+                }
+                uncopied.push(base);
+                if !queues.residency.mirror_detached(entry.texture.range)
+                    && !queues.residency.sparse_registered(entry.texture.extent)
+                {
+                    self.remove_copy(base);
+                    self.retired.remove(&base);
+                }
+            }
+        }
+
+        self.drop_marks_under(&taken);
+        let serial = batch.submit(queues, &self.kernel, self.reports.buffer())?;
+        if let Some(serial) = serial {
+            self.conversion_serial = serial;
+            self.waited.clear();
+            self.stats.converted += batch.sources.len() as u64;
+            for (base, generation) in batch.copies {
+                let entry = self.converted.get_mut(&base).expect("a queued texture");
+                if entry.generation.is_none() { entry.generation = Some(generation); }
+                entry.dirty = PageSpans::default();
+            }
+            self.stats.bytes += batch.bytes;
+            self.stats.reconverted += reconverted;
+        }
+        Ok(serial)
+    }
+
     /// Applies RT promotions at the boundary and before the first batch that can render to
     /// them (PLAN §10). The stable path is a generation read. A concurrent note missed by the
     /// scan has a later generation and will be picked up by the next batch.
@@ -707,7 +747,7 @@ impl FrameBoundary {
         let targets = PageSpans::rendered(rendered);
         let added = targets.not_in(&self.render_targets);
         let reshaped: Vec<u64> = self.reshaped.iter().copied()
-            .filter(|base| self.converted.get(base).is_some_and(|entry| targets.overlaps(PageSpans::pages(entry.texture.range))))
+            .filter(|base| self.converted.get(base).is_some_and(|entry| entry.texture.live.0.iter().any(|&part| targets.overlaps(PageSpans::pages(part)))))
             .collect();
         self.stats.attached += self.attach_aliases(queues, &added, &reshaped)?;
         self.reshaped.clear();
@@ -748,12 +788,147 @@ impl FrameBoundary {
         Ok(())
     }
 
+    pub fn preflight_forget(&self, queues: &LiveQueues, ranges: &[GuestRange]) -> Result<()> {
+        let changed = PageSpans::exact(ranges.iter().copied().filter(|range| range.bytes != 0));
+        self.invalidation_restores(queues, &changed).map(|_| ())
+    }
+
+    fn invalidation_restores(&self, queues: &LiveQueues, changed: &PageSpans) -> Result<Vec<u64>> {
+        for entry in self.converted.values().filter(|entry| changed.0.iter().any(|range| entry.texture.live.overlaps(*range))) {
+            if !entry.texture.closed_cut(&changed) {
+                return Err(Error::unsupported("partial texture invalidation crosses native page-layout dependencies"));
+            }
+        }
+        let mut restore = BTreeSet::new();
+        for &range in &changed.0 {
+            if queues.residency.mirror_has_private(range)
+                && !queues.residency.can_invalidate_mirror_pages(range)
+                && !queues.residency.can_invalidate_mirror(range)
+            {
+                let owners = self.overlapping_copies(PageSpans::pages(range));
+                if owners.is_empty() {
+                    return Err(Error::unsupported("texture invalidation has no owner for a partial native page"));
+                }
+                for owner in owners { restore.extend(self.group(owner)); }
+            }
+        }
+        if restore.iter().any(|base| self.converted[base].texture.live.0.iter()
+            .any(|&part| !queues.residency.mirror_idle(PageSpans::pages(part))))
+        {
+            return Err(Error::new(ErrorKind::Busy, "texture invalidation is waiting for native page owners"));
+        }
+        Ok(restore.into_iter().collect())
+    }
+
+    pub fn set_releasing(&mut self, ranges: impl IntoIterator<Item = GuestRange>) {
+        self.releasing = PageSpans::from_ranges(ranges);
+    }
+
+    pub fn refresh_mappings(&mut self, queues: &mut LiveQueues, changed: &[GuestRange], rendered: &RenderedImages) -> Result<()> {
+        if changed.is_empty() { return Ok(()); }
+        let mut excluded = PageSpans::rendered(rendered);
+        excluded.extend(&PageSpans::from_ranges(self.written.iter().map(|(&base, entry)| GuestRange::new(base, entry.image.bytes))));
+        let bases: Vec<_> = self.converted.iter()
+            .filter(|(_, entry)| changed.iter().any(|range| entry.texture.extent.intersection(*range).is_some()))
+            .map(|(&base, _)| base).collect();
+        for base in bases {
+            let old = &self.converted[&base].texture;
+            let available = PageSpans::exact(queues.residency.mapped_parts(old.extent)).not_in(&excluded);
+            let mapped = old.resident_parts(available.0)?;
+            if mapped.live.0 == old.live.0 { continue; }
+            if !mapped.live_closed() { return Err(Error::unsupported("resident sparse tiles cross native texture page dependencies")); }
+            let added = mapped.live.not_in(&old.live);
+            if added.0.iter().any(|&part| self.overlapping_copy(part, Some(base)).is_some()) {
+                return Err(Error::unsupported("sparse texture rebind overlaps another live native texture layout"));
+            }
+            queues.residency.transfer_mirror(old.range, mapped.range);
+            let entry = self.converted.get_mut(&base).expect("mapped copy selected above");
+            entry.dirty = entry.dirty.intersection(&mapped.live);
+            entry.dirty.extend(&added);
+            self.replace_texture(base, mapped);
+            self.clean_check = None;
+        }
+        Ok(())
+    }
+
+    pub fn flush_pending(&mut self, queues: &mut LiveQueues) -> Result<bool> {
+        let work: Vec<_> = self.converted.iter().filter(|(_, entry)| !entry.dirty.0.is_empty()
+                && !self.releasing.overlaps(PageSpans::pages(entry.texture.extent)))
+            .map(|(&base, _)| (base, false)).collect();
+        if work.is_empty() { return Ok(true); }
+        if !queues.device.can_queue_host_on(QueueKind::Driver) { return Ok(false); }
+        let mut uncopied = Vec::new();
+        self.convert_copies(queues, &work, &mut uncopied)?;
+        Ok(uncopied.is_empty())
+    }
+
     /// An unmap, remap or sparse residency change invalidates the source, including a change
-    /// to only part of its mip chain.
-    pub(crate) fn forget(&mut self, queues: &mut LiveQueues, ranges: &[GuestRange]) -> Result<()> {
+    /// to only part of its mip chain. The guest must have finished accesses to the changed
+    /// pages, as for sparse binds; unrelated batches may still retain their allocations.
+    /// Busy leaves the image registry and report marks unchanged for a later retry.
+    pub fn forget(&mut self, queues: &mut LiveQueues, ranges: &[GuestRange]) -> Result<()> {
         if ranges.is_empty() {
             return Ok(());
         }
+        let changed =
+            PageSpans::from_ranges(ranges.iter().copied().filter(|range| range.bytes != 0));
+        let invalidated = PageSpans::exact(ranges.iter().copied().filter(|range| range.bytes != 0));
+        let restore = match self.invalidation_restores(queues, &invalidated) {
+            Ok(restore) => restore,
+            Err(error) => {
+                if error.kind == ErrorKind::Busy && std::env::var_os("APS5_AGC_TRACE_FRAME_FORGET").is_some() {
+                    crate::diag!("[agc-forget] changed={ranges:?}; Driver completed #{}; last texture conversion #{}",
+                        queues.device.completed_on(QueueKind::Driver), self.conversion_serial);
+                    let mut groups = BTreeSet::new();
+                    for &span in &changed.0 {
+                        for base in self.overlapping_copies(span) {
+                            groups.insert(self.group(base));
+                        }
+                    }
+                    for owners in groups {
+                        let pages = self.group_pages(&owners);
+                        let uncovered = pages.not_in(&invalidated);
+                        crate::diag!("[agc-forget] copies={owners:x?}; pages={:?}; idle={}; not invalidated={:?}",
+                            pages.0, pages.0.iter().all(|&part| queues.residency.mirror_idle(part)), uncovered.0);
+                        for base in owners.into_iter().take(8) { self.converted[&base].texture.trace_layout(); }
+                    }
+                }
+                return Err(error);
+            }
+        };
+        self.attach_aliases(queues, &PageSpans::default(), &restore)?;
+        for &range in &invalidated.0 {
+            if !queues.residency.mirror_has_private(range) { continue; }
+            if queues.residency.can_invalidate_mirror_pages(range) {
+                queues.residency.invalidate_mirror_pages(&mut queues.device, range)?;
+            } else {
+                queues.residency.invalidate_mirror(&mut queues.device, range)?;
+            }
+        }
+        let mut removed = Vec::new();
+        for (&base, entry) in &mut self.converted {
+            if !invalidated.0.iter().any(|range| entry.texture.live.overlaps(*range)) { continue; }
+            for part in &entry.texture.live.0 { self.copy_spans.remove(&part.address); }
+            entry.texture.live = entry.texture.live.not_in(&invalidated);
+            for part in &entry.texture.live.0 { self.copy_spans.insert(part.address, (part.end(), base)); }
+            entry.dirty = entry.dirty.not_in(&invalidated);
+            self.clean_check = None;
+            if entry.texture.live.0.is_empty() {
+                self.retired.remove(&base);
+                for hash in entry.known.drain(..) { self.reports.forget(hash); }
+                entry.generation = None;
+                if !queues.residency.sparse_registered(entry.texture.extent) { removed.push(base); }
+            }
+        }
+        for base in removed {
+            let entry = self.remove_copy(base).expect("empty copy selected above");
+            self.retired.remove(&base);
+            for hash in entry.known { self.reports.forget(hash); }
+        }
+        let expired: Vec<_> = self.converted.iter().filter(|(_, entry)| entry.texture.live.0.is_empty()
+            && !queues.residency.sparse_registered(entry.texture.extent)
+            && invalidated.overlaps(entry.texture.extent)).map(|(&base, _)| base).collect();
+        for base in expired { self.remove_copy(base); }
         let stale_written: Vec<u64> = self.written.iter()
             .filter(|&(&base, entry)| ranges.iter().any(|range| range.address < base.saturating_add(entry.image.bytes) && base < range.end()))
             .map(|(&base, _)| base)
@@ -781,9 +956,6 @@ impl FrameBoundary {
                 }
             }
         }
-        let changed =
-            PageSpans::from_ranges(ranges.iter().copied().filter(|range| range.bytes != 0));
-        self.attach_aliases(queues, &changed, &[])?;
         // A report can still describe the old allocation even when its address has been
         // mapped again by the next flip. Clear those slots before admitting new submissions.
         self.reports.discard(|words| {
@@ -799,18 +971,14 @@ impl FrameBoundary {
     /// level counts as mapped when the pages it ends in are. With no level mapped the copy
     /// stays whole: its conversion finds the memory missing and waits for the mappings to change.
     fn mapped(queues: &LiveQueues, texture: TextureCopy) -> Result<TextureCopy> {
-        Ok(Self::mapped_more(queues, &texture)?.unwrap_or(texture))
+        texture.resident_parts(queues.residency.mapped_parts(texture.extent))
     }
 
     /// The copy of more levels of `texture`'s surface than it holds, when its surface is not
     /// all mapped and that many of its levels are.
     fn mapped_more(queues: &LiveQueues, texture: &TextureCopy) -> Result<Option<TextureCopy>> {
-        let whole = PageSpans::pages(GuestRange::new(texture.range.address, texture.whole_bytes()));
-        let end = match queues.residency.first_gap(whole) {
-            Some(gap) => gap.address & !(va::MIRROR_PAGE_BYTES - 1),
-            None => whole.end(),
-        };
-        Ok(texture.mapped_part(end)?.filter(|part| part.range.bytes > texture.range.bytes || (!texture.is_partial() && end < whole.end())))
+        let mapped = texture.resident_parts(queues.residency.mapped_parts(texture.extent))?;
+        Ok((mapped.live.0 != texture.live.0).then_some(mapped))
     }
 
     /// The copies but the one at `except` that have bytes in `texture`'s range, when each copies
@@ -820,13 +988,9 @@ impl FrameBoundary {
     fn layer_copies(&self, texture: &TextureCopy, except: Option<u64>) -> Option<Vec<u64>> {
         let range = texture.range;
         let mut layers = Vec::new();
-        for (&base, entry) in self.converted.range(..range.end()).rev() {
-            if entry.texture.range.end() <= range.address {
-                break;
-            }
-            if Some(base) == except {
-                continue;
-            }
+        for base in self.overlapping_copies(range).into_iter().collect::<BTreeSet<_>>() {
+            let entry = &self.converted[&base];
+            if Some(base) == except { continue; }
             if !texture.holds_layers_of(&entry.texture) {
                 return None;
             }
@@ -843,7 +1007,7 @@ impl FrameBoundary {
         discovered.retain(|base| !bases.contains(base));
         for base in bases {
             refresh.remove(base);
-            let entry = self.converted.remove(base).expect("a copy listed by layer_copies");
+            let entry = self.remove_copy(*base).expect("a copy listed by layer_copies");
             self.retired.remove(base);
             queues.residency.transfer_mirror(entry.texture.range, range);
             for hash in entry.known {
@@ -859,13 +1023,10 @@ impl FrameBoundary {
 
     /// The last copy that has bytes in `range`, but the one at `except`.
     fn overlapping_copy(&self, range: GuestRange, except: Option<u64>) -> Option<&Converted> {
-        // The existing copies' byte ranges are disjoint, even when their pages are shared.
-        self.converted
-            .range(..range.end())
-            .rev()
-            .find(|(&base, _)| Some(base) != except)
-            .map(|(_, entry)| entry)
-            .filter(|entry| entry.texture.range.end() > range.address)
+        if range.bytes == 0 { return None; }
+        let first = self.copy_spans.range(..=range.address).next_back().map_or(range.address, |(&start, _)| start);
+        self.copy_spans.range(first..range.end()).filter(|(_, (end, base))| *end > range.address && Some(*base) != except)
+            .find_map(|(_, (_, base))| self.converted.get(base))
     }
 
     /// What shaders wrote and what has a copy, for the target dump: the written images with
@@ -910,8 +1071,36 @@ impl FrameBoundary {
         }
         entry.generation = None;
         entry.rewritten = false;
-        entry.texture = texture;
+        entry.dirty = texture.live.clone();
+        self.replace_texture(base, texture);
         Ok(true)
+    }
+
+    fn overlapping_copies(&self, range: GuestRange) -> Vec<u64> {
+        if range.bytes == 0 { return Vec::new(); }
+        let first = self.copy_spans.range(..=range.address).next_back().map_or(range.address, |(&start, _)| start);
+        self.copy_spans.range(first..range.end()).filter(|(_, (end, _))| *end > range.address)
+            .map(|(_, (_, base))| *base).collect()
+    }
+
+    fn index_copy(&mut self, base: u64) {
+        for part in &self.converted[&base].texture.live.0 {
+            self.copy_spans.insert(part.address, (part.end(), base));
+        }
+    }
+
+    fn remove_copy(&mut self, base: u64) -> Option<Converted> {
+        let entry = self.converted.remove(&base)?;
+        self.retired.remove(&base);
+        for part in &entry.texture.live.0 { self.copy_spans.remove(&part.address); }
+        Some(entry)
+    }
+
+    fn replace_texture(&mut self, base: u64, texture: TextureCopy) {
+        let entry = self.converted.get_mut(&base).expect("a texture copy being replaced");
+        for part in &entry.texture.live.0 { self.copy_spans.remove(&part.address); }
+        entry.texture = texture;
+        self.index_copy(base);
     }
 
     /// A report named the copy at `base`: it is in use. A retired copy comes back, converted
@@ -995,8 +1184,7 @@ impl FrameBoundary {
         }
         let bases: Vec<u64> = self.retired.iter().copied()
             .filter(|&base| {
-                let (first, last) = self.group(base);
-                self.converted.range(first..=last).all(|(member, _)| self.retired.contains(member))
+                self.group(base).iter().all(|member| self.retired.contains(member))
             })
             .take(RECLAIMS)
             .collect();
@@ -1010,92 +1198,56 @@ impl FrameBoundary {
         }
     }
 
-    /// Returns to the alias the copies whose mirror pages meet `spans`, the copies at `bases`,
-    /// and every copy that shares a mirror page with one of them: residency retains a run while
-    /// any of its owners hold it, so copies sharing a page go back together, even if their image
-    /// bytes are disjoint. Copies are disjoint and sorted by base, so the starts and the ends of
-    /// their page spans do not decrease: the copies meeting a span and the copies sharing pages
-    /// with a copy are runs, found from their ends without walking the others.
+    /// Returns all owners sharing live mirror pages, after checking every selected owner.
     fn attach_aliases(&mut self, queues: &mut LiveQueues, spans: &PageSpans, bases: &[u64]) -> Result<u64> {
-        if self.converted.is_empty() {
-            return Ok(0);
-        }
-        let mut groups: Vec<(u64, u64)> = Vec::new();
+        let mut members = BTreeSet::new();
         for &span in &spans.0 {
-            let mut meeting: Vec<u64> = self.converted.range(..span.end()).rev()
-                .take_while(|(_, entry)| PageSpans::pages(entry.texture.range).end() > span.address)
-                .map(|(&base, _)| base)
-                .collect();
-            meeting.reverse();
-            for base in meeting {
-                if groups.last().is_some_and(|&(first, last)| (first..=last).contains(&base)) {
-                    continue;
-                }
-                groups.push(self.group(base));
-            }
+            for base in self.overlapping_copies(span) { members.extend(self.group(base)); }
         }
         for &base in bases {
-            if self.converted.contains_key(&base) {
-                groups.push(self.group(base));
-            }
+            if self.converted.contains_key(&base) { members.extend(self.group(base)); }
         }
-        // Two groups are the same run or apart.
-        groups.sort_unstable();
-        groups.dedup();
-        if groups.iter().any(|&(first, last)| !queues.residency.mirror_idle(self.group_pages(first, last))) {
-            return Err(Error::new(ErrorKind::Busy, "render-target promotion is waiting for a texture mirror"));
+        for &base in &members {
+            if self.converted[&base].texture.live.0.iter()
+                .any(|&part| !queues.residency.mirror_idle(PageSpans::pages(part)))
+            {
+                return Err(Error::new(ErrorKind::Busy, "render-target promotion is waiting for a texture mirror"));
+            }
         }
         let mut attached = 0;
-        for (first, last) in groups {
-            let members: Vec<u64> = self.converted.range(first..=last).map(|(&base, _)| base).collect();
-            for base in members {
-                let range = self.converted[&base].texture.range;
-                if queues.residency.mirror_detached(range) {
-                    attached += 1;
-                }
-                queues.residency.attach_mirror(&mut queues.device, range)?;
-                let entry = self.converted.remove(&base).expect("selected above");
-                self.retired.remove(&base);
-                self.clean_check = None;
-                for hash in entry.known {
-                    self.reports.forget(hash);
-                }
-            }
+        for base in members {
+            let range = self.converted[&base].texture.range;
+            attached += u64::from(self.converted[&base].texture.live.0.iter().any(|&part| queues.residency.mirror_detached(part)));
+            queues.residency.attach_mirror(&mut queues.device, range)?;
+            let entry = self.remove_copy(base).expect("owner selected above");
+            self.retired.remove(&base);
+            self.clean_check = None;
+            for hash in entry.known { self.reports.forget(hash); }
         }
         Ok(attached)
     }
 
-    /// The first and last base of the run of copies sharing mirror pages with the copy at `base`,
-    /// directly or through each other ([`Self::attach_aliases`]).
-    fn group(&self, base: u64) -> (u64, u64) {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let pages = |entry: &Converted| PageSpans::pages(entry.texture.range);
-        let (mut first, mut start) = (base, pages(&self.converted[&base]).address);
-        while let Some((&before, entry)) = self.converted.range(..first).next_back() {
-            if pages(entry).end() <= start {
-                break;
+    fn group(&self, base: u64) -> Vec<u64> {
+        let mut owners = BTreeSet::from([base]);
+        let mut pending = vec![base];
+        while let Some(owner) = pending.pop() {
+            for part in &self.converted[&owner].texture.live.0 {
+                for neighbor in self.overlapping_copies(PageSpans::pages(*part)) {
+                    if owners.insert(neighbor) { pending.push(neighbor); }
+                }
             }
-            (first, start) = (before, pages(entry).address);
         }
-        let (mut last, mut end) = (base, pages(&self.converted[&base]).end());
-        while let Some((&after, entry)) = self.converted.range((Excluded(last), Unbounded)).next() {
-            if pages(entry).address >= end {
-                break;
-            }
-            (last, end) = (after, pages(entry).end());
-        }
-        (first, last)
+        owners.into_iter().collect()
     }
 
-    /// The mirror pages of the copies from `first` to `last`.
-    fn group_pages(&self, first: u64, last: u64) -> GuestRange {
-        let start = PageSpans::pages(self.converted[&first].texture.range).address;
-        GuestRange::new(start, PageSpans::pages(self.converted[&last].texture.range).end() - start)
+    fn group_pages(&self, owners: &[u64]) -> PageSpans {
+        PageSpans::from_ranges(owners.iter().flat_map(|base| self.converted[base].texture.live.0.iter().copied()))
     }
+
 }
 
 /// Sorted, disjoint ranges of mirror pages. Adjacent runs with independent owners stay apart.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct PageSpans(Vec<GuestRange>);
 
 impl PageSpans {
@@ -1118,7 +1270,11 @@ impl PageSpans {
     }
 
     fn from_ranges(ranges: impl IntoIterator<Item = GuestRange>) -> Self {
-        let mut ranges: Vec<_> = ranges.into_iter().map(Self::pages).collect();
+        Self::exact(ranges.into_iter().map(Self::pages))
+    }
+
+    fn exact(ranges: impl IntoIterator<Item = GuestRange>) -> Self {
+        let mut ranges: Vec<_> = ranges.into_iter().collect();
         ranges.sort_unstable_by_key(|span| span.address);
         let mut spans = Self::default();
         for range in ranges {
@@ -1141,6 +1297,22 @@ impl PageSpans {
         self.0
             .get(index)
             .is_some_and(|span| span.address < range.end())
+    }
+
+    fn intersection(&self, other: &Self) -> Self {
+        let mut parts = Vec::new();
+        let mut first = 0;
+        for range in &self.0 {
+            while first < other.0.len() && other.0[first].end() <= range.address { first += 1; }
+            for peer in other.0[first..].iter().take_while(|peer| peer.address < range.end()) {
+                if let Some(part) = range.intersection(*peer) { parts.push(part); }
+            }
+        }
+        Self::exact(parts)
+    }
+
+    fn extend(&mut self, other: &Self) {
+        *self = Self::exact(self.0.iter().chain(&other.0).copied());
     }
 
     /// The parts of these spans that `other` does not cover, in order.
@@ -1177,7 +1349,7 @@ impl PageSpans {
 struct ConversionBatch {
     stream: PacketStream,
     sources: Vec<GuestRange>,
-    generations: Vec<u64>,
+    copies: Vec<(u64, u64)>,
     bytes: u64,
 }
 
@@ -1192,7 +1364,7 @@ impl ConversionBatch {
         Ok(Self {
             stream,
             sources: Vec::new(),
-            generations: Vec::new(),
+            copies: Vec::new(),
             bytes: 0,
         })
     }
@@ -1202,23 +1374,25 @@ impl ConversionBatch {
         queues: &mut LiveQueues,
         kernel: &TextureKernel,
         texture: &TextureCopy,
+        dirty: &PageSpans,
     ) -> Result<bool> {
         let range = texture.range;
-        let pages = PageSpans::pages(range);
+        if dirty.0.is_empty() { return Ok(false); }
         // Reports can outlive the guest mapping. The sampling batch made its sources resident.
-        if queues
-            .residency
-            .guest_backings(pages.address, pages.bytes)
-            .is_none()
+        if dirty.0.iter().any(|&part| {
+            let pages = PageSpans::pages(part);
+            queues.residency.guest_backings(pages.address, pages.bytes).is_none()
+        })
         {
             return Ok(false);
         }
-        let generation = queues
-            .residency
-            .collect_writes(range.address, range.bytes)?;
+        let mut generation = u64::MAX;
+        for part in &dirty.0 {
+            generation = generation.min(queues.residency.collect_writes(part.address, part.bytes)?);
+        }
         let mapped = match queues
             .residency
-            .detach_mirror(&mut queues.device, range, &self.sources)
+            .detach_mirror_parts(&mut queues.device, range, &dirty.0, &self.sources)
         {
             Ok(mapped) => mapped,
             Err(error) if error.kind != ErrorKind::DeviceLost && !queues.device.is_faulted() => {
@@ -1227,10 +1401,10 @@ impl ConversionBatch {
             }
             Err(error) => return Err(error),
         };
-        kernel.emit(&mut self.stream, texture, &mapped)?;
-        self.sources.push(range);
-        self.generations.push(generation);
-        self.bytes += texture.bytes();
+        kernel.emit(&mut self.stream, texture, &mapped, dirty)?;
+        self.sources.extend(dirty.0.iter().map(|&part| PageSpans::pages(part)));
+        self.copies.push((range.address, generation));
+        self.bytes += dirty.0.iter().map(|part| part.bytes).sum::<u64>();
         Ok(true)
     }
 

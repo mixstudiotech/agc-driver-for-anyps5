@@ -658,6 +658,10 @@ fn eop_flips_unsupported() -> Failure {
 }
 
 interface_export! {
+    fn AgcDriverCompiledShaders() -> u64 {
+        crate::agc::abi::agc().target.compiled_shaders()
+    }
+
     fn AgcDriverRegisterVideoOutput(handle: u32, output: *const VideoOutput, error: *mut Error) -> i32 {
         interface_call(error, || Driver::get().flips.register(handle, required(output, "video output")?))
     }

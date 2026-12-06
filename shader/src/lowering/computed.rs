@@ -48,11 +48,18 @@
 //!
 //! Table entries are byte offsets from G, so the code needs no relocation when loaded.
 //!
+//! When no free dispatch SGPR block remains, a dedicated VGPR keeps every borrowed SGPR.
+//! The original target is captured before the guest return address is written, including when
+//! source and destination overlap. Dynamic table entries then name restore pads, which reload
+//! the saved SGPRs and branch to the real guest block. Static branches and fallthrough bypass
+//! these pads. Calls return guest PCs, and both call and return transfers restore their loans
+//! before any guest instruction executes. Lane saves and restores work with EXEC zero.
+//!
 //! With linked regions ([`crate::Linkage`]) the program's pcs run through the shader's words
 //! and then each region's, and the table covers them all. That stub takes eight SGPRs (`y`):
 //! it keeps SCC in y6 and G in `y[4:5]`, and finds the byte index span by span (y2 starts at
-//! N; A is a span's guest address, S its first pc and L its bytes), so no span may cross a
-//! 4 GiB boundary:
+//! N; A is a span's guest address, S its first pc and L its bytes). A shader crossing a 4 GiB
+//! boundary is split into two spans before emitting these checks:
 //!
 //! ```text
 //!     s_getpc_b64   y[4:5]
@@ -81,7 +88,7 @@ use super::waitcnt::encode_gfx10;
 use super::{derive, unsupported, Ctx};
 use crate::cfg::computed::{SOP1_GETPC_B64, SOP1_SETPC_B64, SOP1_SWAPPC_B64, SOPK_CALL_B64};
 use crate::ir::opcodes::{self, flag, Xlat};
-use crate::ir::{memops, Fields, Flat, FlatSegment, Instruction, InstructionFamily as F, JumpTarget, Operand, Smem, VopExt};
+use crate::ir::{memops, Fields, Flat, FlatSegment, Instruction, InstructionFamily as F, JumpTarget, Operand, Smem, Vop3, VopExt};
 use crate::link_requests::{LinkCell, CELL_STATE, CELL_TARGET, PENDING_OFFSET, REQUESTED};
 use crate::CompileError;
 
@@ -93,6 +100,16 @@ pub const MISS_LABEL: u32 = 0xffff_fff4;
 pub const DISPATCH_SGPRS: u8 = 4;
 /// SGPRs the dispatch sequence of a program with linked regions uses.
 pub const LINKED_DISPATCH_SGPRS: u8 = 8;
+
+/// Dedicated lanes survive only the dispatch transfer, until its restore landing pad.
+#[derive(Clone, Copy)]
+pub(super) struct DispatchSpill {
+    pub vgpr: u8,
+    pub count: u8,
+}
+
+const VOP3_READLANE_B32: u16 = 0x360;
+const VOP3_WRITELANE_B32: u16 = 0x361;
 
 const SOP1_MOV_B32: u16 = 0x03;
 const SOP1_MOV_B64: u16 = 0x04;
@@ -168,18 +185,88 @@ impl Ctx<'_> {
                         "computed jumps need SGPRs above the shader's own",
                     )
                 })?;
-                let copy = Fields::Sop1 {
-                    sdst: Operand::Sgpr(x),
-                    src0,
-                };
-                self.lower_gfx1013(inst, F::Sop1, SOP1_MOV_B64, copy)?;
+                if let Some(spill) = self.dispatch_spill {
+                    self.lower_gfx1013(inst, F::Sopp, SOPP_WAITCNT, Fields::Sopp { simm16: encode_gfx10(63, 7, 0) })?;
+                    for k in 0..spill.count {
+                        self.write_dispatch_lane(inst, Operand::Sgpr(x + k), k)?;
+                    }
+                }
+                self.capture_dispatch_target(inst, x, src0)?;
+                if let Some(spill) = self.dispatch_spill {
+                    for k in 0..2 {
+                        self.write_dispatch_lane(inst, Operand::Sgpr(x + k), spill.count + k)?;
+                    }
+                    self.restore_spills(inst)?;
+                    if inst.has_flag(flag::CALL) {
+                        self.write_address(inst, sdst, self.return_address(inst))?;
+                        if let Operand::Sgpr(first) = sdst {
+                            for k in 0..2 {
+                                let register = first + k;
+                                if (x..x + spill.count).contains(&register) {
+                                    self.write_dispatch_lane(inst, Operand::Sgpr(register), register - x)?;
+                                }
+                            }
+                        }
+                    }
+                    for k in 0..2 {
+                        self.read_dispatch_lane(inst, x + k, spill.count + k)?;
+                    }
+                    return self.branch(inst, DISPATCH_LABEL);
+                }
                 DISPATCH_LABEL
             }
         };
+        self.restore_spills(inst)?;
         if inst.has_flag(flag::CALL) {
             self.write_address(inst, sdst, self.return_address(inst))?;
         }
         self.branch(inst, destination)
+    }
+
+    fn capture_dispatch_target(&mut self, origin: &Instruction, first: u8, source: Operand) -> Result<(), CompileError> {
+        if source == Operand::Scc {
+            self.lower_gfx1013(origin, F::Sop2, SOP2_CSELECT_B32,
+                Fields::Sop2 { sdst: Operand::Sgpr(first), src0: Operand::InlineInt(1), src1: Operand::InlineInt(0) })?;
+            return self.lower_gfx1013(origin, F::Sop1, SOP1_MOV_B32,
+                Fields::Sop1 { sdst: Operand::Sgpr(first + 1), src0: Operand::InlineInt(0) });
+        }
+        let mask = match source {
+            Operand::VccZ => Operand::VccLo,
+            Operand::ExecZ => Operand::ExecLo,
+            _ => return self.lower_gfx1013(origin, F::Sop1, SOP1_MOV_B64,
+                Fields::Sop1 { sdst: Operand::Sgpr(first), src0: source }),
+        };
+        // A condition source is a zero-extended 0 or 1, not a pair of temporary SGPRs.
+        let select = |sdst| Fields::Sop2 { sdst: Operand::Sgpr(sdst), src0: Operand::InlineInt(1), src1: Operand::InlineInt(0) };
+        self.lower_gfx1013(origin, F::Sop2, SOP2_CSELECT_B32, select(first + 2))?;
+        self.lower_gfx1013(origin, F::Sopc, if self.wave64 { 0x12 } else { SOPC_CMP_EQ_U32 },
+            Fields::Sopc { src0: mask, src1: Operand::InlineInt(0) })?;
+        self.lower_gfx1013(origin, F::Sop2, SOP2_CSELECT_B32, select(first))?;
+        self.lower_gfx1013(origin, F::Sop1, SOP1_MOV_B32,
+            Fields::Sop1 { sdst: Operand::Sgpr(first + 1), src0: Operand::InlineInt(0) })?;
+        self.lower_gfx1013(origin, F::Sopc, SOPC_CMP_LG_U32,
+            Fields::Sopc { src0: Operand::Sgpr(first + 2), src1: Operand::InlineInt(0) })
+    }
+
+    fn write_dispatch_lane(&mut self, origin: &Instruction, value: Operand, lane: u8) -> Result<(), CompileError> {
+        let spill = self.dispatch_spill.expect("dispatch spill is allocated");
+        let fields = Vop3::new(Operand::Vgpr(spill.vgpr), [value, Operand::InlineInt(lane as i8), Operand::Raw(0)]);
+        self.lower_gfx1013(origin, F::Vop3, VOP3_WRITELANE_B32, Fields::Vop3(fields))
+    }
+
+    fn read_dispatch_lane(&mut self, origin: &Instruction, register: u8, lane: u8) -> Result<(), CompileError> {
+        let spill = self.dispatch_spill.expect("dispatch spill is allocated");
+        let fields = Vop3::new(Operand::Sgpr(register), [Operand::Vgpr(spill.vgpr), Operand::InlineInt(lane as i8), Operand::Raw(0)]);
+        self.lower_gfx1013(origin, F::Vop3, VOP3_READLANE_B32, Fields::Vop3(fields))
+    }
+
+    pub(super) fn restore_dispatch(&mut self, origin: &Instruction) -> Result<(), CompileError> {
+        let spill = self.dispatch_spill.expect("dispatch spill is allocated");
+        let first = self.dispatch.expect("dispatch SGPRs are allocated");
+        for k in 0..spill.count {
+            self.read_dispatch_lane(origin, first + k, k)?;
+        }
+        Ok(())
     }
 
     /// PS5 hardware gives a merged-stage front half its back half's address in `s[6:7]`; gfx11
@@ -283,7 +370,16 @@ impl Ctx<'_> {
             .regions
             .iter()
             .map(|r| (r.address, r.start, r.bytes));
+        let mut checked_spans = Vec::new();
         for (address, start, bytes) in std::iter::once(own).chain(spans) {
+            address.checked_add(u64::from(bytes)).ok_or(CompileError::InvalidOptions("guest code address range overflows"))?;
+            let first = u64::from(bytes).min((1u64 << 32) - u64::from(address as u32)) as u32;
+            checked_spans.push((address, start, first));
+            if first < bytes {
+                checked_spans.push((address + u64::from(first), start + first, bytes - first));
+            }
+        }
+        for (address, start, bytes) in checked_spans {
             before_load.extend([
                 sop2(SOP2_SUB_U32, s(3), s(0), Operand::constant(address as u32)),
                 sop2(SOP2_ADD_U32, s(7), s(3), Operand::constant(start)),

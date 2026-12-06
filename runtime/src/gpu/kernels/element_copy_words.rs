@@ -2,7 +2,7 @@
 //! with llvm-mc (LLVM 21.1.6, `-arch=amdgcn -mcpu=gfx1013 -mattr=+wavefrontsize64`).
 //! Do not edit by hand.
 
-pub const WORDS: [u32; 340] = [
+pub const WORDS: [u32; 357] = [
     0xf410_0200, // s_load_dwordx16 s[8:23], s[0:1], 0x0
     0xfa00_0000,
     0xf410_0600, // s_load_dwordx16 s[24:39], s[0:1], 0x40
@@ -15,11 +15,11 @@ pub const WORDS: [u32; 340] = [
     0xfa00_0100,
     0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
     0xbf09_4903, // s_cmp_ge_u32 s3, s73
-    0xbf85_0146, // s_cbranch_scc1 done
+    0xbf85_0157, // s_cbranch_scc1 done
     0xd746_0001, // v_lshl_add_u32 v1, s2, 6, v0
     0x0401_0c02,
     0x7da8_0248, // v_cmpx_gt_u32_e32 s72, v1
-    0xbf88_0142, // s_cbranch_execz done
+    0xbf88_0153, // s_cbranch_execz done
     0x874e_ff04, // s_and_b32 s78, s4, 0xff
     0x0000_00ff,
     0x8f4e_984e, // s_lshl_b32 s78, s78, 24
@@ -271,6 +271,24 @@ pub const WORDS: [u32; 340] = [
     0x0002_0a50,
     0x7e1e_0251, // v_mov_b32_e32 v15, s81
     0x501e_1e80, // v_add_co_ci_u32_e32 v15, vcc, 0, v15, vcc
+    0xbf0d_824b, // s_bitcmp1_b32 s75, 2
+    0xbf84_000f, // s_cbranch_scc0 clip_done
+    0xbf09_854a, // s_cmp_ge_u32 s74, 5
+    0xbf85_0054, // s_cbranch_scc1 done
+    0xbecc_0333, // s_mov_b32 s76, s51
+    0xbecd_0334, // s_mov_b32 s77, s52
+    0xbed0_0335, // s_mov_b32 s80, s53
+    0xbed1_0336, // s_mov_b32 s81, s54
+    0xbed2_0381, // s_mov_b32 s82, 1
+    0x8f52_4a52, // s_lshl_b32 s82, s82, s74
+    0xd70f_6a10, // v_add_co_u32 v16, vcc, s82, v14
+    0x0002_1c52,
+    0x5022_1e80, // v_add_co_ci_u32_e32 v17, vcc, 0, v15, vcc
+    0x7de6_1c4c, // v_cmpx_le_u64_e32 s[76:77], v[14:15]
+    0x7dec_2050, // v_cmpx_ge_u64_e32 s[80:81], v[16:17]
+    0x7de6_210e, // v_cmpx_le_u64_e32 v[14:15], v[16:17]
+    0xbf88_0047, // s_cbranch_execz done
+    // clip_done:
     0xbf0d_804b, // s_bitcmp1_b32 s75, 0
     0xbf85_002a, // s_cbranch_scc1 fill
     0xbf0d_814b, // s_bitcmp1_b32 s75, 1

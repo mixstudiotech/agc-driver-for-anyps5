@@ -37,14 +37,6 @@ mod platform {
     use super::*;
     use crate::{backend::QueueKind, residency::PlatformWindow, Device};
 
-    fn kind(queue: Queue) -> QueueKind {
-        match queue {
-            Queue::Graphics => QueueKind::Graphics,
-            Queue::Compute => QueueKind::Compute,
-            Queue::ComputeQueue(index) => QueueKind::ComputeQueue(index),
-        }
-    }
-
     impl HostQueues for Device {
         fn open_queue(&mut self, queue: Queue) -> Result<()> {
             match queue {
@@ -55,7 +47,7 @@ mod platform {
         }
 
         fn available(&mut self, queue: Queue) -> bool {
-            self.can_queue_host_on(kind(queue))
+            self.can_queue_host_on(QueueKind::from(queue))
         }
     }
 

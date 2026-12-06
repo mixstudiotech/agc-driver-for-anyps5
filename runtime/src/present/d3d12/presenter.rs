@@ -923,8 +923,11 @@ impl D3d12Presenter {
         Err(Error::new(
             ErrorKind::DeviceLost,
             format!(
-                "F_copy {frame} did not complete within {} ms (removal reason {})",
+                "F_copy {frame} did not complete within {} ms (F_ready {}, F_copy {}, last queued {}, removal reason {})",
                 self.config.timeout.as_millis(),
+                self.ready(),
+                self.copied(),
+                self.frames,
                 self.removed_reason().as_deref().unwrap_or("none")
             ),
         ))

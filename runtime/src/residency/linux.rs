@@ -75,11 +75,7 @@ impl GuestResidency<LinuxWindow> {
 impl ResidencyDevice for Device {
     fn completed(&mut self, queue: Queue) -> u64 {
         self.poll();
-        self.completed_on(match queue {
-            Queue::Graphics => QueueKind::Graphics,
-            Queue::Compute => QueueKind::Compute,
-            Queue::ComputeQueue(index) => QueueKind::ComputeQueue(index),
-        })
+        self.completed_on(QueueKind::from(queue))
     }
 
     fn wait_idle(&mut self) -> Result<()> {
@@ -168,6 +164,12 @@ impl ResidencyWindow for LinuxWindow {
 
     fn mirror_idle(&self, guest: u64) -> bool {
         self.window.mirror_idle(guest)
+    }
+
+    fn mirror_can_invalidate(&self, guest: u64, bytes: u64) -> bool { self.window.can_invalidate_mirror(guest, bytes) }
+
+    fn mirror_invalidate(&mut self, device: &mut Device, guest: u64, bytes: u64) -> Result<u64> {
+        self.window.invalidate_mirror(device, guest, bytes)
     }
 
     fn mirror_memory(&self, guest: u64) -> Option<&Buffer> {

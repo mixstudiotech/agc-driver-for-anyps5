@@ -78,7 +78,7 @@ pub trait Engine {
     fn arm_wake(&mut self) -> bool { false }
     /// Releases the imports overlapping `range` and replies whether it released any: at once, or
     /// once the GPU work that holds them has finished (D148).
-    fn release(&mut self, range: GuestRange, reply: SyncSender<bool>);
+    fn release(&mut self, range: GuestRange, reply: SyncSender<bool>) -> Result<()>;
     /// The bitmap the APR thread reads before requesting a cache rinse.
     fn cached_windows(&self) -> Arc<CachedWindows>;
     /// Queues the cache rinse and replies once it retires.
@@ -172,7 +172,7 @@ impl Worker {
     }
 
     fn busy(&self) -> bool {
-        !self.failed && self.engine.busy()
+        !self.failed && (!self.submissions.is_empty() || self.engine.busy())
     }
 
     /// Serves `tasks` until told to stop or every sender is gone.
@@ -288,7 +288,7 @@ impl Worker {
                 if self.failed {
                     let _ = reply.send(false);
                 } else {
-                    self.engine.release(range, reply);
+                    if let Err(error) = self.engine.release(range, reply) { self.fail(error); }
                 }
             }
             Task::Rinse { reply } => {
@@ -342,7 +342,11 @@ impl Worker {
         if self.submissions.is_empty() {
             return Ok(());
         }
-        self.engine.synchronize()?;
+        match self.engine.synchronize() {
+            Ok(()) => {}
+            Err(error) if error.kind == ErrorKind::Busy => return Ok(()),
+            Err(error) => return Err(error),
+        }
         for submission in std::mem::take(&mut self.submissions) {
             self.engine.submit(&submission)?;
         }

@@ -1,5 +1,8 @@
 //! Patches of host words, compared with fresh recording over plain CPU memory.
 
+mod dma;
+mod acquire;
+
 use agcdrv::agc::target::{DmaEnd, Draw, DrawModifier, Kind, Notice, Op, Patch, Queue, ReleaseData};
 use agcdrv::agc::{
     cmd::{

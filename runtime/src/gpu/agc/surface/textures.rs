@@ -12,6 +12,7 @@ use crate::residency::GuestRange;
 use crate::{Buffer, Device, Error, Result};
 use shader::descriptors::{HostDescriptors, TailSlot};
 use shader::TargetIsa;
+use super::PageSpans;
 
 /// MAX_MIP, BASE_LEVEL and LAST_LEVEL in a PS5 T# each have four bits.
 const MAX_MIPS: usize = 16;
@@ -211,6 +212,8 @@ impl ImageView {
         let dispatches = copy_dispatches(&guest, origin, &host, va::mirror(origin), levels.clone())?;
         Ok(TextureCopy {
             range,
+            extent: range,
+            live: PageSpans::exact([range]),
             guest,
             host,
             origin,
@@ -223,9 +226,12 @@ impl ImageView {
 
 /// A mip chain occupying one range of the mirror window, the level at one slot of a mip tail, or
 /// the levels of a chain the title has mapped so far.
+#[derive(Clone)]
 pub(super) struct TextureCopy {
     /// The bytes of the levels copied.
     pub range: GuestRange,
+    pub extent: GuestRange,
+    pub live: PageSpans,
     guest: SurfaceLayout,
     host: SurfaceLayout,
     /// Where the layouts start: the view's address, or the tail block of a view at a slot.
@@ -269,18 +275,14 @@ impl TextureCopy {
         offset % stride == 0 && self.guest.is_window(&part.guest, first) && self.host.is_window(&part.host, first)
     }
 
-    /// Bytes of the levels copied.
-    pub fn bytes(&self) -> u64 {
-        self.range.bytes
-    }
-
     /// Whether levels of the surface are left out because their memory is not mapped.
     pub fn is_partial(&self) -> bool {
-        self.levels != self.whole
+        self.levels != self.whole || self.live.0.as_slice() != [self.extent]
     }
 
     /// Bytes from the copy's first to the end of `level` in the larger of the two layouts. The
     /// levels of a tiled chain lie smallest first, those of the tail in the first block.
+    #[cfg(test)]
     fn level_end(&self, level: u32) -> u64 {
         let end = |layout: &SurfaceLayout| layout.mip_level(level).map_or(u64::MAX, |mip| mip.offset + mip.size);
         end(&self.guest).max(end(&self.host))
@@ -290,6 +292,7 @@ impl TextureCopy {
     /// title that streams a chain maps its small levels first and the larger ones as they
     /// arrive, and samples none it has not mapped. `None` when no level ends there, and for
     /// arrays, volumes and views at a tail slot, which are copied whole or not at all.
+    #[cfg(test)]
     pub fn mapped_part(&self, end: u64) -> Result<Option<Self>> {
         let desc = self.guest.desc();
         if self.whole.start != 0 || self.whole.end < 2 || desc.layers > 1 || desc.volume || self.guest.is_linear() || self.range.address != self.origin {
@@ -303,6 +306,8 @@ impl TextureCopy {
         let dispatches = copy_dispatches(&self.guest, self.origin, &self.host, va::mirror(self.origin), levels.clone())?;
         Ok(Some(Self {
             range: GuestRange::new(self.origin, self.level_end(first)),
+            extent: self.extent,
+            live: PageSpans::exact([GuestRange::new(self.origin, self.level_end(first))]),
             guest: self.guest.clone(),
             host: self.host.clone(),
             origin: self.origin,
@@ -313,8 +318,64 @@ impl TextureCopy {
     }
 
     /// Bytes of every level the surface has: what [`Self::mapped_part`] takes its part of.
+    #[cfg(test)]
     pub fn whole_bytes(&self) -> u64 {
         self.level_end(self.whole.start)
+    }
+
+    pub fn resident_parts(&self, parts: Vec<GuestRange>) -> Result<Self> {
+        let live = PageSpans::exact(parts).intersection(&PageSpans::exact([self.extent]));
+        let end = live.0.last().map_or(self.extent.address, |part| part.end());
+        let mut result = self.clone();
+        result.range = GuestRange::new(self.extent.address, end - self.extent.address);
+        result.live = live;
+        if !result.live_closed() {
+            return Err(Error::unsupported("resident texture pages do not close native layout dependencies"));
+        }
+        result.levels = self.whole.clone();
+        result.dispatches = copy_dispatches(&self.guest, self.origin, &self.host, va::mirror(self.origin), self.whole.clone())?;
+        Ok(result)
+    }
+
+    pub fn closed_page_bytes(&self) -> Option<u64> {
+        if !self.guest.same_placement(&self.host)
+            || self.guest.block_bytes() > 65536
+            || self.guest.desc().bytes_per_element != self.host.desc().bytes_per_element
+            || self.guest.block_extent() != self.host.block_extent()
+            || self.guest.is_linear() != self.host.is_linear()
+            || self.guest.is_thick() != self.host.is_thick()
+        { return None; }
+        if self.guest.is_linear() { return Some(va::MIRROR_PAGE_BYTES); }
+        let (guest, host) = (self.guest.equation(), self.host.equation());
+        let xor = self.guest.pipe_bank_xor_bytes() ^ self.host.pipe_bank_xor_bytes();
+        (12..=16).find(|&bits| {
+            guest[bits..] == host[bits..] && (u64::from(xor) >> bits) == 0
+                && self.origin % self.guest.block_bytes().min(1u64 << bits) == 0
+        }).map(|bits| 1u64 << bits)
+    }
+
+    pub fn closed_cut(&self, changed: &PageSpans) -> bool {
+        self.live.not_in(changed).0.is_empty() || self.closed_page_bytes().is_some_and(|page| {
+            changed.0.iter().filter(|range| self.live.overlaps(**range))
+                .all(|range| range.address % page == 0 && range.end() % page == 0)
+        })
+    }
+
+    pub fn live_closed(&self) -> bool {
+        self.live.0.as_slice() == [self.extent] || self.live.0.is_empty()
+            || self.closed_page_bytes().is_some_and(|page| self.live.0.iter().all(|part| {
+                (part.address == self.extent.address || part.address % page == 0)
+                    && (part.end() == self.extent.end() || part.end() % page == 0)
+            }))
+    }
+
+    pub fn dirty_pages(&self, written: &PageSpans) -> PageSpans {
+        let Some(page) = self.closed_page_bytes() else { return self.live.clone(); };
+        let changed = PageSpans::exact(written.0.iter().map(|range| {
+            let start = range.address & !(page - 1);
+            GuestRange::new(start, range.end().next_multiple_of(page) - start)
+        }));
+        self.live.intersection(&changed)
     }
 
     /// The guest surface, for a report.
@@ -322,6 +383,19 @@ impl TextureCopy {
         let desc = self.guest.desc();
         format!("{}x{}x{} elements of {} bytes, {} layers, {} levels, mode {}", desc.width, desc.height, desc.depth.max(1), desc.bytes_per_element,
             desc.layers.max(1), desc.mip_levels.max(1), desc.swizzle_mode)
+    }
+
+    #[cold]
+    pub fn trace_layout(&self) {
+        crate::diag!("[agc-forget] texture {} origin={:#x} levels={:?} whole={:?}", self.range, self.origin, self.levels, self.whole);
+        for (name, layout) in [("guest", &self.guest), ("host", &self.host)] {
+            crate::diag!("[agc-forget] {name} desc={:?} block={} extent={:?} stride={} xor={:#x} equation={:x?}",
+                layout.desc(), layout.block_bytes(), layout.block_extent(), layout.slice_stride(),
+                layout.pipe_bank_xor_bytes(), layout.equation());
+            for level in self.levels.clone() {
+                crate::diag!("[agc-forget] {name} mip {level}: {:?}", layout.mip_level(level));
+            }
+        }
     }
 }
 
@@ -363,45 +437,29 @@ impl TextureKernel {
         [&self.code, &self.params]
     }
 
-    /// Initializes the padding of pages that just left the alias, then copies the image's
-    /// raw bytes and overlays the host-layout texels. Neighboring textures may share a page,
-    /// so subsequent refreshes copy only their own bytes. MEC DMA_DATA is synchronous.
+    /// Initializes newly private pages from their aliases, then updates only dirty texels.
+    /// Existing host padding and live texels outside the dirty spans remain unchanged.
     pub fn emit(
         &self,
         stream: &mut PacketStream,
         texture: &TextureCopy,
         mapped: &[GuestRange],
+        dirty: &PageSpans,
     ) -> Result<()> {
-        let range = texture.range;
         for &span in mapped {
-            if span.address < range.address {
-                emit_memory_copy(
-                    stream,
-                    true,
-                    span.address,
-                    va::mirror(span.address),
-                    range.address - span.address,
-                )?;
-            }
-            if span.end() > range.end() {
-                emit_memory_copy(
-                    stream,
-                    true,
-                    range.end(),
-                    va::mirror(range.end()),
-                    span.end() - range.end(),
-                )?;
-            }
+            emit_memory_copy(stream, true, span.address, va::mirror(span.address), span.bytes)?;
         }
-        emit_memory_copy(
-            stream,
-            true,
-            range.address,
-            va::mirror(range.address),
-            range.bytes,
-        )?;
-        self.kernel
-            .emit_pass(stream, true, &texture.dispatches, self.params.address())
+        for part in &dirty.0 {
+            let mut dispatches = texture.dispatches.clone();
+            let start = va::mirror(part.address);
+            let end = va::mirror(part.end());
+            for dispatch in &mut dispatches {
+                dispatch.params[43..47].copy_from_slice(&[start as u32, (start >> 32) as u32, end as u32, (end >> 32) as u32]);
+                dispatch.params[67] |= 4;
+            }
+            self.kernel.emit_pass(stream, true, &dispatches, self.params.address())?;
+        }
+        Ok(())
     }
 }
 

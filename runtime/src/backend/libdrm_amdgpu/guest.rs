@@ -380,6 +380,42 @@ impl GuestWindow {
         self.mirror.as_ref().and_then(|mirror| mirror.private.get(&guest)).is_none_or(|run| run.memory.idle())
     }
 
+    /// Checks actual private-run coverage and all Driver uses, including shared target sets.
+    pub fn can_invalidate_mirror(&self, guest: u64, bytes: u64) -> bool {
+        let Some(end) = guest.checked_add(bytes) else { return false };
+        if bytes == 0 || guest % va::MIRROR_PAGE_BYTES != 0 || bytes % va::MIRROR_PAGE_BYTES != 0 || guest < self.base || end > self.end {
+            return false;
+        }
+        let Some(mirror) = &self.mirror else { return false };
+        let lower = mirror.private.range(..=guest).next_back().map_or(guest, |(&start, _)| start);
+        mirror.private.range(lower..end).filter(|(&start, run)| start + run.bytes > guest)
+            .all(|(&start, run)| guest <= start && start + run.bytes <= end && run.memory.allocation.idle_on(super::QueueKind::Driver))
+    }
+
+    /// Replaces only whole runs no longer accessed by the guest. Their old allocations remain
+    /// held by earlier submissions; ordinary RT promotion keeps its all-queue idle check.
+    pub fn invalidate_mirror(&mut self, device: &mut Device, guest: u64, bytes: u64) -> Result<u64> {
+        if !Rc::ptr_eq(&self.session, &device.session) {
+            return Err(Error::invalid("guest mirror belongs to another device"));
+        }
+        device.session.healthy()?;
+        if !self.can_invalidate_mirror(guest, bytes) {
+            return Err(Error::new(ErrorKind::Busy, "mirror invalidation cuts a private run or Driver work still uses it"));
+        }
+        let end = guest + bytes;
+        let starts: Vec<u64> = self.mirror.as_ref().expect("checked above").private.range(guest..end).map(|(&start, _)| start).collect();
+        let mut released = 0;
+        for start in starts {
+            let run = self.mirror.as_mut().expect("checked above").private.remove(&start).expect("listed above");
+            if let Err(error) = self.restore_mirror(start, run.bytes) {
+                self.mirror.as_mut().expect("checked above").private.insert(start, run);
+                return Err(error);
+            }
+            released += run.bytes;
+        }
+        Ok(released)
+    }
+
     /// The driver memory of the run that starts at `guest`.
     pub fn mirror_memory(&self, guest: u64) -> Option<&Buffer> {
         self.mirror.as_ref()?.private.get(&guest).map(|run| &run.memory)

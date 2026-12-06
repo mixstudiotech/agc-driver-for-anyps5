@@ -2,6 +2,8 @@
 //! WP4's display, event and memory paths on the real WDDM device (PLAN §§11–12).
 
 mod display;
+mod acquire;
+mod dma_limits;
 mod events;
 mod harness;
 mod memory;

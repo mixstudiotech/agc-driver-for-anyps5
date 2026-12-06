@@ -9,6 +9,10 @@ use std::{collections::BTreeMap, ffi::c_void, ptr::{self, NonNull}, time::Instan
 use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE}, System::Memory::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS, PAGE_READWRITE, MEMORY_MAPPED_VIEW_ADDRESS}};
 
 mod mirror;
+mod mirror_invalidation;
+mod partial_mirror;
+mod sparse_retry;
+mod sparse_epoch;
 
 const PAGE: u64 = va::GUEST_PAGE_BYTES;
 static GPU_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -129,12 +133,15 @@ struct Alias {
 struct SectionMemory {
     sections: Vec<SectionView>,
     aliases: BTreeMap<usize, Alias>,
+    refused: std::sync::Arc<std::sync::Mutex<BTreeMap<u64, ImportRefusal>>>,
+    redirected: std::sync::Arc<std::sync::Mutex<BTreeMap<usize, usize>>>,
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SectionMemory {
     fn new() -> Self { Self::with_sections(3, 4) }
 
-    fn with_sections(count: usize, pages: u64) -> Self { Self { sections: (0..count).map(|_| SectionView::with_pages(pages)).collect(), aliases: BTreeMap::new() } }
+    fn with_sections(count: usize, pages: u64) -> Self { Self { sections: (0..count).map(|_| SectionView::with_pages(pages)).collect(), aliases: BTreeMap::new(), refused: Default::default(), redirected: Default::default(), epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)) } }
 
     /// The CPU's view of the guest memory, for once the residency owns this.
     fn cpu(&self) -> GuestCpu {
@@ -147,6 +154,7 @@ impl SectionMemory {
         let address = guest.checked_sub(va::GUEST_WINDOW_BASE)?;
         let region = (address / va::IMPORT_WINDOW_BYTES) as usize;
         let offset = address % va::IMPORT_WINDOW_BYTES;
+        let region = self.redirected.lock().unwrap().get(&region).copied().unwrap_or(region);
         let size = self.sections.get(region)?.bytes;
         if bytes == 0 || offset + bytes > size { return None; }
         let view = unsafe { MapViewOfFile(self.sections[region].section, FILE_MAP_ALL_ACCESS, 0, 0, size as usize) };
@@ -163,8 +171,11 @@ impl SectionMemory {
 }
 
 impl GuestMemory for SectionMemory {
-    fn mapping_generation(&self) -> u64 { 1 }
-    fn map_import(&mut self, guest: u64, bytes: u64) -> Result<NonNull<c_void>, ImportRefusal> { self.map(guest, bytes).ok_or(ImportRefusal::NotGpuVisible) }
+    fn mapping_generation(&self) -> u64 { self.epoch.load(std::sync::atomic::Ordering::Acquire) }
+    fn map_import(&mut self, guest: u64, bytes: u64) -> Result<NonNull<c_void>, ImportRefusal> {
+        if let Some(why) = self.refused.lock().unwrap().get(&guest).copied() { return Err(why); }
+        self.map(guest, bytes).ok_or(ImportRefusal::NotGpuVisible)
+    }
     fn unmap_import(&mut self, alias: NonNull<c_void>) { self.unmap(alias); }
     fn map_backing(&mut self, guest: u64, bytes: u64) -> runtime::Result<NonNull<c_void>> { self.map(guest, bytes).ok_or_else(|| runtime::Error::invalid("section alias outside test memory")) }
     fn unmap_backing(&mut self, alias: NonNull<c_void>) { self.unmap(alias); }

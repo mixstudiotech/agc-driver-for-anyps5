@@ -282,8 +282,10 @@ impl AmdPrivateAbi {
     const GFX_IB_ENTRY_TYPE: u32 = 0;
     const GFX_IP_TYPE: u32 = 1;
     const SINGLE_ENTRY: u32 = 1;
-    /// More IB entries than any layout the transport builds.
-    pub const MAX_IB_ENTRIES: usize = 64;
+    /// The verified gfx11.5 KMD has eight 16-byte IB slots and reserves 32 command dwords for
+    /// their four-dword INDIRECT_BUFFER packets. A ninth entry overwrites its stack metadata,
+    /// then underflows the NOP padding count (32 - 36), as fixed-02's kernel dump demonstrates.
+    pub const MAX_IB_ENTRIES: usize = 8;
     const ADDRESS_HIGH_SHIFT: u32 = u32::BITS;
     const RECORDS_BYTES: usize =
         AllocationHeader::SIZE + AllocationEntry::SIZE + AllocationMetadata::SIZE;
@@ -567,9 +569,7 @@ impl AmdPrivateAbi {
 
     /// Submit private data listing `entries` in execution order.
     pub fn submission_entries(&self, entries: &[IbEntry]) -> Result<Vec<u8>> {
-        if entries.is_empty() || entries.len() > Self::MAX_IB_ENTRIES {
-            return Err(Error::invalid("a submission lists 1 to 64 IBs"));
-        }
+        self.validate_ib_count(entries.len())?;
         let mut data = vec![0; SubmitHeader::SIZE + entries.len() * GfxIbRecord::SIZE];
         Self::put32(&mut data, SubmitHeader::VERSION, Self::ABI_VERSION);
         Self::put32(&mut data, SubmitHeader::ENTRY_COUNT, entries.len() as u32);
@@ -599,7 +599,21 @@ impl AmdPrivateAbi {
         }
         Ok(data)
     }
+
+    /// Check a raw request before preparing its command images or issuing any KMT work. Larger
+    /// guest streams must form complete batches with their own state preamble and main replay;
+    /// splitting an already prepared IB list would lose that per-kernel-submission state contract.
+    pub(super) fn validate_ib_count(&self, count: usize) -> Result<()> {
+        if count == 0 || count > Self::MAX_IB_ENTRIES {
+            return Err(Error::invalid("a physical submission lists 1 to 8 IBs"));
+        }
+        Ok(())
+    }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/backend/wddm/private.rs"]
+mod tests;
 
 /// The dword at `at` in `data`, or "absent" past its end.
 pub(super) fn dword_at(data: &[u8], at: usize) -> String {

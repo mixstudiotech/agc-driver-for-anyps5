@@ -1,0 +1,8 @@
+# Proof-program and manifest hashes remain raw byte hashes; keep their checkout bytes stable.
+runtime/tests/formal/verify_import_planner_layout.py text eol=lf
+runtime/tests/formal/import-planner-source-bindings.json text eol=lf
+runtime/tests/formal/verify_partial_prt.py text eol=lf
+runtime/tests/formal/partial-prt-source-bindings.json text eol=lf
+runtime/tests/formal/README.md text eol=lf
+# Preserve the exact, previously reviewed CRLF baseline; source validation also accepts LF.
+runtime/tests/formal/fixtures/imports_aos.rs -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

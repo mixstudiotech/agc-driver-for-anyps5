@@ -1,0 +1,180 @@
+{
+  "version": 1,
+  "status": "reviewed",
+  "manual_review_pending": false,
+  "review_date": "2026-12-06",
+  "source_files": {
+    "runtime/src/gpu/agc/frame.rs": "dcf05276af5344458fc994639d187233964998e33150c41f0d8f3a1e27f4185c",
+    "runtime/src/gpu/agc/surface/textures.rs": "bf0d4629fd45bb79534db0a70178222e1567dcf4724194606c03ac3586be6f5f",
+    "runtime/src/amd/surface/retile.rs": "2edc1cacd681053d67c7839c08e970aff91000462a4f2534f17732b10bbef781",
+    "runtime/src/amd/surface/tiling.rs": "87e30b1682b9bcd098f2b31c231bcaa4c01d272ca307b3b75ced1f15ef42dd1c",
+    "runtime/src/backend/wddm/guest.rs": "03957cc0868af0266a8e093d6c98acb772c6fcf7325802bbc126c3c34b5612d4",
+    "runtime/src/backend/wddm/mod.rs": "bb004a9d517a60665460534442cb6afb844078868f31c4c9fb4ba1c7284780b2",
+    "runtime/src/residency/mod.rs": "b5698be789620f84b9dcedc5a6bcf8a4afd44f063dabfb8bfdd2c57feb03739e",
+    "runtime/src/residency/wddm.rs": "52c8c13d0d2373f03cd38adfcfc0293592df5fb9862e425b8576f99304b69d4c",
+    "runtime/src/gpu/agc/device.rs": "58208686ffe21be66441a3a8b3a5b8edf3209525f6c93fa0a9e57f0856ae618b",
+    "runtime/src/gpu/agc/device/execution.rs": "0d6171eed54d458ca05162e01055133e3d0af36132382df2182b606cacbc4d90",
+    "runtime/src/agc/driver/device.rs": "9a1aafb547d315368aef7dd9fcf1c47b22e021ead17148c149a9b7d10ab9a0da",
+    "runtime/src/gpu/agc/snapshot.rs": "dbee74c7080fb48cfac7a099be15c70fbfc3d17e52c0e26984c676d6947ff99e",
+    "runtime/src/gpu/kernels/element_copy.s": "b1340c0307d37da259567d6fabd8b047372123974ceff9ccf849ad59f7288088",
+    "runtime/src/gpu/kernels/element_copy_words.rs": "5aa0d23a74101d217326eb058ab7a1fef356c21babafb082ea59dae16c1dff98",
+    "runtime/src/residency/sparse.rs": "4b0809b64ed2ce085915f3bcdf3a40e4b7da81dfc0f0e82c629327ba2de15cd0"
+  },
+  "scope": "Manually source-related finite transition models for partial PRT mirror invalidation. Exact hashes freeze the reviewed text; solver success does not prove Rust, WDDM, compiler lowering or game progress. The old mapping13 model is not rebound or extended.",
+  "source_roles": {
+    "runtime/src/gpu/agc/frame.rs": "Live/Dirty/Cut state, closure preflight, delta refresh, owner transfer, pending and retired-copy cleanup",
+    "runtime/src/gpu/agc/surface/textures.rs": "Source-to-host texel footprint and live/dirty intervals",
+    "runtime/src/amd/surface/retile.rs": "Clipped raw and element conversion dispatches",
+    "runtime/src/backend/wddm/guest.rs": "Fragments, physical offsets, canonical backing registry, physical charge and paging/GPU retirement",
+    "runtime/src/backend/wddm/mod.rs": "Direct/Weak TargetSet uses, observed fences and deferred paging horizon",
+    "runtime/src/residency/mod.rs": "Logical fragments/owners, protected source imports, rollback and physical budget",
+    "runtime/src/residency/wddm.rs": "Backend forwarding and physical accounting",
+    "runtime/src/gpu/agc/device.rs": "Pending mapping changes and acknowledgement",
+    "runtime/src/agc/driver/device.rs": "Worker::feed retains submissions on Busy; advance still calls engine.poll. This does not model PendingRelease queue order, which is not FIFO.",
+    "runtime/src/gpu/kernels/element_copy.s": "CLIP gate before copied-source loads/fill stores; complete-element bounds",
+    "runtime/src/amd/surface/tiling.rs": "Manually inspected tiled mip offset/stride alignment induction, same_placement and element_offset; real table validity and all addressed bytes staying inside the original extent remain valid-layout premises",
+    "runtime/src/gpu/agc/device/execution.rs": "flush_pending before admission and conversion-serial wait before guest queue submit; scheduling/completion are not proved",
+    "runtime/src/gpu/agc/snapshot.rs": "Independently source-reviewed auxiliary fragment CPU-offset consumer, not a separate SMT theorem",
+    "runtime/src/gpu/kernels/element_copy_words.rs": "Frozen assembled ISA paired with reviewed assembly; model does not verify shader compiler or encoder",
+    "runtime/src/residency/sparse.rs": "bind_sparse_runs refreshes completed retirement epochs before outside_retiring; sparse/lost retry can unblock admission without reaching prepare or seeing a new sparse snapshot"
+  },
+  "source_fragments": {
+    "runtime/src/gpu/agc/surface/textures.rs": [
+      "self.guest.desc().bytes_per_element != self.host.desc().bytes_per_element",
+      "if self.guest.is_linear() { return Some(va::MIRROR_PAGE_BYTES); }",
+      "self.origin % self.guest.block_bytes().min(1u64 << bits) == 0",
+      "for &span in mapped",
+      "for part in &dirty.0"
+    ],
+    "runtime/src/gpu/agc/frame.rs": [
+      "self.invalidation_restores(queues, &invalidated)",
+      "self.attach_aliases(queues, &PageSpans::default(), &restore)?",
+      "entry.dirty = entry.dirty.not_in(&invalidated)",
+      "self.retired.remove(&base)",
+      "entry.dirty = entry.dirty.intersection(&mapped.live)"
+    ],
+    "runtime/src/residency/mod.rs": [
+      "if old == new { return; }",
+      "protected.push(owner)",
+      "self.backing_bytes + self.host_copy_bytes() + bytes > self.budget",
+      "let mapping_generation = self.refresh_retirements()?;",
+      "fn refresh_retirements(&mut self) -> Result<u64>",
+      "self.retiring.retain(|entry| entry.released.is_none_or(|at| at == generation))"
+    ],
+    "runtime/src/backend/wddm/guest.rs": [
+      "offset: run.offset + cut_end - start",
+      "run.backing.paging.set(run.backing.paging.get().max(device.pending_paging))",
+      "backing.mapped.get() == 0",
+      "Rc::strong_count(&backing.memory.allocation) == 1"
+    ],
+    "runtime/src/backend/wddm/mod.rs": [
+      "self.uses.idle_on(queue) && self.sets.borrow().iter().filter_map(Weak::upgrade).all(|set| set.uses.idle_on(queue))"
+    ],
+    "runtime/src/agc/driver/device.rs": [
+      "self.feed().and_then(|()| self.engine.poll())",
+      "Err(error) if error.kind == ErrorKind::Busy => return Ok(())"
+    ],
+    "runtime/src/gpu/agc/device.rs": [
+      "frame.preflight_forget(queues, &[range])",
+      "parts.push((range, if done { new } else { old }))",
+      "frame.forget(queues, &[range])?",
+      "if self.sparse.deferred"
+    ],
+    "runtime/src/gpu/kernels/element_copy.s": [
+      "v_cmpx_le_u64 s[76:77], v[14:15]",
+      "v_cmpx_ge_u64 s[80:81], v[16:17]",
+      "v_cmpx_le_u64 v[14:15], v[16:17]"
+    ],
+    "runtime/src/residency/sparse.rs": [
+      "if !self.retiring.is_empty() { self.refresh_retirements()?; }",
+      "self.outside_retiring(gap, |part| parts.push(part))"
+    ]
+  },
+  "domain": {
+    "abstract_pages": 4,
+    "abstract_page_bytes": 4,
+    "abstract_texel_bytes": 2,
+    "abstract_texels": 8,
+    "abstract_allocation_granule_bytes": 16,
+    "backings": 3,
+    "owners": 3,
+    "preflight_groups": 3,
+    "weak_targetsets": 2,
+    "fifo_capacity": 3,
+    "clip_address_bits": 64,
+    "native_page_classification_address_bits": 64,
+    "native_block_sizes_bytes": [
+      256,
+      4096,
+      65536
+    ],
+    "native_page_bits": [
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "hardware_mirror_page_bytes_for_context_only": 4096,
+    "retirement_records": 3,
+    "mapping_epoch_values": [
+      0,
+      1,
+      2,
+      3
+    ]
+  },
+  "assumptions": [
+    "A guest mapping invalidation permits no subsequent old guest access to its exact byte set; bytes outside it may still be read.",
+    "The finite layout is a bijection of eight complete two-byte texels; real tiling equations, padding, overlapping images and all formats are not extracted or proved.",
+    "The additional native-byte classification lemmas use full 64-bit byte addresses: both in-block offsets fit the same 256/4096/65536-byte block; their page-high bits match; the common base is aligned to min(block,page); neither final address wraps.",
+    "For tiled layouts, constructors supply block-aligned mip offsets and slice strides; identical mip placement/tail origins/pitch/block extents/Tiling/BPE supply a common block index and coordinate input. The predicate's origin alignment to min(block,page) supplies common-base alignment. Source association of these facts was manually reviewed; the solver does not extract or verify constructors. Linear layouts are a separate exact-address-equality case with no origin page-alignment premise, not a block_bytes=0 instance of the tiled lemma.",
+    "The live interval's extent-edge exceptions additionally require all addressed source and normalized-host texel bytes to lie inside the same original extent. Host addresses are normalized by the fixed mirror offset, a multiple of every tested page size.",
+    "Known fence observations equal actual completion; unknown observations conservatively refuse retirement. No concurrent new Driver submission occurs between preflight and commit.",
+    "GPU direct/shared references and canonical registry records obey their abstract ownership semantics; Rust Rc/Weak, KMT, physical pages, weak memory and OS paging are not machine verified.",
+    "Hard native mapping failure quarantines the session; a partially changed page table cannot be repaired by restoring only metadata.",
+    "The acknowledged mapping generation is distinct from an input snapshot generation: input generations may advance while an explicit pending request remains retained.",
+    "FIFO retry checks only request conservation and a poll call. It neither assumes nor establishes that hardware work completes or that a 3D scene is reached.",
+    "The finite epoch branch samples one successful CPU mapping epoch before filtering; a release is complete only for Some(epoch). Epoch inequality permits an import retry but does not guarantee any CPU mutation is ready. Callback readiness is an independent premise, and no prior prepare or new sparse snapshot is assumed. Epoch publication, races, wraparound and actual PFN identity are not proved."
+  ],
+  "limitations": [
+    "UNSAT describes only the handwritten bounded transition formulas, not Rust or FFI correctness.",
+    "SAT mutants demonstrate requirements are distinguishable in this finite domain, not that those mutants exist in the implementation.",
+    "The 64-bit clip arithmetic lemma is exact for the modeled positive sizes 1/2/4/8/16; the load/store event ordering remains a manual instruction-level association.",
+    "No native WDDM safety, scheduling fairness, end-to-end liveness, GPU cache coherence, performance or game rendering result follows from this model."
+  ],
+  "manual_association": {
+    "reviewer": "gpt-6.1-sol extra-high source review at parent request after production freeze",
+    "status": "Source-to-model association reviewed; not a machine-checked implementation refinement or an independent model peer-review certificate",
+    "layout": "closed_page_bytes now explicitly checks BPE, handles linear separately and uses origin%min(block,page). Tiled constructor tail/untailed induction gives block-aligned mip offsets/stride. same_placement compares whole MipLevel records, including pitch and tail origin. The native high-mask/parity, common-alignment, page-classification and bounded-live membership lemmas use these supplied premises.",
+    "extent_boundary": "Extent-edge exemptions in live_closed require every addressed source and normalized-host texel byte inside the same original extent. This is a valid-layout/TextureCopy factory obligation, including mip-tail slots; neither arbitrary invalid layouts nor all Rust overflow cases are proved. Mirror normalization removes a fixed page-aligned window offset.",
+    "transaction": "All-group preflight is per FrameBoundary::forget call, before its selected mappings/live/dirty/marks mutate; it is not an atomic transaction over every range in a SparseMappings snapshot. Unsupported closure errors are a distinct fatal refusal, not hardware progress or Busy retry. No new Driver submission during preflight/apply is a temporal source premise. The frozen invalidation_restores helper preserves closed_cut checks; ranges without a backend fast path select transitive page-coowner groups. Every selected allocation must be all-queue idle before strict attach_aliases may restore a wider group; attach_aliases rechecks all members before any mutation. A selected busy owner refuses without changing mappings/registry/marks. This fallback does not prove future GPU progress or avoid all possible guest dependency cycles.",
+    "acknowledgement": "The model ACK is the completed release/change acknowledgement, not SparseMappings.generation. SparseMappings may store the latest input snapshot generation while deferred=true and applied keeps old state. PendingRelease::answer is reached after release_step finishes residency release and frame.forget; hard errors do not acknowledge success. SparseMappings partial imports/lost retries and native failure internals are not exhaustively modeled.",
+    "fifo": "The FIFO model corresponds only to Worker submissions retained by feed on Busy and the following advance poll call. It does not assert FIFO ordering for HostDevice::releases, which uses swap_remove; polling does not prove any fence advances.",
+    "lifetime": "Fragments share one canonical Buffer via Rc<MirrorBacking>, preserve physical offset, and remain fully charged while mapped or GPU/TargetSet/Rc or paging-fence holds prevent reap. Canonical registry replaces the removed unused paging_retained provision. KMT failures poison the session; actual OS quarantine and fences remain external assumptions.",
+    "owners_delta_cleanup": "detach_mirror_parts protects the full owner plus earlier batch sources, and rollback removes only added owner references and newly made gaps. transfer_mirror old==new is a no-op. Frame/TextureKernel raw-copy only newly private runs and clip dirty/live element stores; retired keys are removed with converted entries. Mathematical sets/bitmasks do not prove Vec/BTreeMap algorithms, allocation failure paths or cache behavior.",
+    "history": "Abstract-only artifacts remain in formal-partial-abstract-01 through -05. The initial bound-01 solver run describes the preceding Frame version; a following current-source recheck detected the intended strict-idle fallback edit, so it is not the current binding. Old mapping-source-bindings.json and its13 queries remain historical and intentionally stale for the new implementation.",
+    "newline_review": "2026-12-06: only source-hash equivalence was widened to CRLF versus LF byte-pair normalization; every non-newline source byte remains bound. Current raw source bytes were first checked against the preceding reviewed raw hashes. No transition formula, layout assumption, production source, SMT2 hashing or proof scope changed.",
+    "epoch_refresh": "2026-12-06: independently reviewed extraction of prepare retain policy into private refresh_retirements, its returned epoch reuse in prepare, and conditional invocation in bind_sparse_runs before outside_retiring. None/incomplete releases and Some(current) remain excluded; Some(other) expires. Empty retiring skips the memory callback, preserving the ordinary no-memory/no-op path. bind_lost_sparse error reinsertion still conserves pending ranges. Six UNSAT formulas cover policy/error/no-callback/same-epoch/fresh-epoch/overlap safety; omit-refresh and drop-incomplete mutants are SAT, and callback refusal remains a possible defer. The three-step admission self-cycle is a bounded CPU dependency model, not a concurrency or GPU liveness theorem.",
+    "epoch_native_evidence": "Parent-reported real WDDM A/B: old exe9ea1 with nocapture showed sparse_epoch target bound=[] versus expected middle before watchdog93;93 itself is not the failure evidence. Final candidate93f328cc with fixture4ae4ad passed same-epoch repeated zero, direct epoch2 rebind without prepare/snapshot, fresh-section GPU values and both neighbor guards, clean second retry, process0.141s; four existing sparse_retry tests passed. This confirms the narrow regression and is not a complete attribution of GTA fixed06 failure or proof of game/3D success."
+  },
+  "source_raw_sha256_at_review": {
+    "runtime/src/gpu/agc/frame.rs": "0d3de2fe8cd96ab14365923873e0be53cdc1a3a2d14191064836434804ada8cd",
+    "runtime/src/gpu/agc/surface/textures.rs": "8802b28ea3f75f20d1334b775cc31f7f17c54f8373916c47a00e9b61178327bf",
+    "runtime/src/amd/surface/retile.rs": "4d7bb45e55ec3813c3052e2ccbccd3a9b36d3b85707f1688638db176761e0c94",
+    "runtime/src/amd/surface/tiling.rs": "3645beaa6775fcef183aabe2f6fa28c6ec031cbb9761945cbf587e40e19e4293",
+    "runtime/src/backend/wddm/guest.rs": "03957cc0868af0266a8e093d6c98acb772c6fcf7325802bbc126c3c34b5612d4",
+    "runtime/src/backend/wddm/mod.rs": "bb004a9d517a60665460534442cb6afb844078868f31c4c9fb4ba1c7284780b2",
+    "runtime/src/residency/mod.rs": "b5698be789620f84b9dcedc5a6bcf8a4afd44f063dabfb8bfdd2c57feb03739e",
+    "runtime/src/residency/wddm.rs": "52c8c13d0d2373f03cd38adfcfc0293592df5fb9862e425b8576f99304b69d4c",
+    "runtime/src/gpu/agc/device.rs": "88001914c84c81fb057627769d19087d3765f080144387820573f4d1dc1ca9e7",
+    "runtime/src/gpu/agc/device/execution.rs": "0df4d50b1ba9a4dcff59b897ce9f738ec7c5815240cf7f4ee53d4eb05915e8ed",
+    "runtime/src/agc/driver/device.rs": "9a1aafb547d315368aef7dd9fcf1c47b22e021ead17148c149a9b7d10ab9a0da",
+    "runtime/src/gpu/agc/snapshot.rs": "dbee74c7080fb48cfac7a099be15c70fbfc3d17e52c0e26984c676d6947ff99e",
+    "runtime/src/gpu/kernels/element_copy.s": "b1340c0307d37da259567d6fabd8b047372123974ceff9ccf849ad59f7288088",
+    "runtime/src/gpu/kernels/element_copy_words.rs": "5aa0d23a74101d217326eb058ab7a1fef356c21babafb082ea59dae16c1dff98",
+    "runtime/src/residency/sparse.rs": "4b0809b64ed2ce085915f3bcdf3a40e4b7da81dfc0f0e82c629327ba2de15cd0"
+  },
+  "source_hash_mode": "crlf-to-lf-v1",
+  "source_hash_definition": "Only source association hashes replace each CRLF byte pair with LF before SHA-256. Lone CR, BOM, whitespace and every other byte remain significant. Model, binding, SMT2 and artifact hashes are always raw. Raw SHA-256 at review and observed raw SHA-256 per run are retained for provenance."
+}

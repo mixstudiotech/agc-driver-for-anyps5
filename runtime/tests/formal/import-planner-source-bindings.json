@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "status": "reviewed",
+  "manual_review": "Root manually compared the frozen tuple baseline, private SoA constructor and each observer/run branch. Equal lengths follow from creating cache with pages.len() and retaining both private vectors without later mutation. Observer models assume that relation; the separate bounded constructor lemma relates full-page last-wins assignments. No Rust, allocator, hash-table, OS, scheduling, GPU or performance proof is claimed.",
+  "binding_boundary": "Source-only CRLF-to-LF canonical hashes detect every other byte change. They do not establish the handwritten SMT-to-Rust relation. Raw review hashes and observed raw hashes preserve checkout provenance; review status and mathematical association are unchanged.",
+  "sources": {
+    "baseline": {
+      "path": "runtime/tests/formal/fixtures/imports_aos.rs",
+      "sha256": "c02aeb1cebcb3e01644dbd725b219bd71ad1672cee04f906a5433866d49fddfa",
+      "required_fragments": [
+        "pub(super) struct ImportPages(Vec<(u64, ImportCache)>);"
+      ],
+      "raw_sha256_at_review": "c1cee05dbddb6b4a174e9ec69d969c210ec96c071adb9b0bc90a4dfebe7fff88"
+    },
+    "candidate": {
+      "path": "runtime/src/residency/imports.rs",
+      "sha256": "2fcf251b9bf8f65454f417d55f75238ad364ecc1748b35975b635d8e9268f4a7",
+      "required_fragments": [
+        "pub(super) struct ImportPages {\n    pages: Vec<u64>,\n    cache: Vec<ImportCache>,\n}",
+        "let mut cache = vec![ImportCache::Bypass; pages.len()];",
+        "cache[first..stop].fill(policy);",
+        "Ok(Self { pages, cache })",
+        "(self.pages[index], self.cache[index])",
+        "for index in 0..self.len()",
+        "physical.get(&self.page(stop))",
+        "!distinct.insert(next.0)"
+      ],
+      "raw_sha256_at_review": "fd757b36c695b8be95ec28c4b2d1308d85ebe80a47d819f8548ddd68b36a25a5"
+    }
+  },
+  "manual_association": {
+    "representation": "For active indices i, old[i]=(candidate.pages[i],candidate.cache[i]); old_len=pages_len=cache_len. Model ids/policies name the candidate pages/cache arrays. Private construction preserves equal lengths; observer lemmas assume this reviewed relation.",
+    "constructor": "PA IDs remain unchanged. Default Bypass; each policy span applies only to individually fully contained pages; later spans override earlier ones. Constructor interval lemma uses equivalent containment rather than executing Rust slice fill.",
+    "requirements": "Held backing-id set and missing distinct (PA, policy) keys. Hashing, bucket order, allocation and HashMap internals are not modeled.",
+    "run": "All first indices 0..7 separately, with first<length and both reachable present/absent branches. Reuse requires each page's own key, same backing and contiguous 64-bit offsets. New stops at policy change, an imported key, or a repeated PA.",
+    "source_review_pending": false
+  },
+  "bounds": {
+    "pages": "0..8",
+    "PA_identities": "0..3; these are abstract page identities, not GPU addresses",
+    "policies": [
+      "Bypass",
+      "Cached",
+      "Noncoherent",
+      "Coherent"
+    ],
+    "backing_ids": "1..3 for present physical keys",
+    "offsets": "Unsigned 64-bit, page-aligned, at most UINT64_MAX - 8*PAGE_BYTES for present keys",
+    "PAGE_BYTES": 16384,
+    "constructor_spans": "0..3 intervals, byte starts at least -PAGE_BYTES relative to an aligned positive base and ends at most 9*PAGE_BYTES; clipped to the modeled import"
+  },
+  "excluded": [
+    "Rust execution and compiler",
+    "allocator/OOM and panic equivalence",
+    "FFI and OS imports",
+    "weak memory/concurrency",
+    "GPU behavior and fences",
+    "performance/cache-miss or frame-rate proof",
+    "arbitrary lengths or PA/backing domains beyond the stated bounds"
+  ],
+  "source_hash_mode": "crlf-to-lf-v1",
+  "source_hash_definition": "Only source association hashes replace each CRLF byte pair with LF before SHA-256. Lone CR, BOM, whitespace and every other byte remain significant. Model, binding, SMT2 and artifact hashes are always raw. Raw SHA-256 at review and observed raw SHA-256 per run are retained for provenance.",
+  "fixture_provenance": "Frozen tuple baseline copied byte-for-byte (8105 bytes, raw SHA c1cee05dbddb6b4a174e9ec69d969c210ec96c071adb9b0bc90a4dfebe7fff88) from the formerly ignored .build baseline. CRLF-to-LF canonical content equals repository HEAD imports.rs at this review. Original representation/constructor/run association is preserved."
+}

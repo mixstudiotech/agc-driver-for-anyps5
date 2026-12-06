@@ -2,6 +2,9 @@
 //! advances by GetSize, the words are the encoders', a failure leaves NOPs, and the game's
 //! allocation callback may move the buffer to a new chunk.
 
+mod dma;
+mod acquire;
+
 use agcdrv::agc::cmd::packets::HostPackets;
 use agcdrv::agc::cmd::tables::{TableConverter, TableMemory};
 use agcdrv::agc::cmd::{CommandEncoder, DeviceConstants, HostGeneration};
@@ -211,7 +214,7 @@ fn get_size_bounds_every_form() {
     let encoder = CommandEncoder::new(&tables);
     let acquire = |cb_db| Op::Acquire { pfp: true, cb_db, gcr: 0x8000, ranged: false, base: 0, size: 0, poll: 0 };
     // The longest acquire is a colour writeback on graphics; no render backends elsewhere.
-    assert_eq!(encoder.bound(Kind::Acquire, Queue::Graphics).unwrap(), 18);
+    assert_eq!(encoder.bound(Kind::Acquire, Queue::Graphics).unwrap(), 22);
     assert_eq!(encoder.bound(Kind::Acquire, Queue::Compute).unwrap(), 8);
     let modifier = DrawModifier::default();
     let forms = [

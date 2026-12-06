@@ -11,6 +11,15 @@ use runtime::gpu::packets::PacketStream;
 use runtime::ir::RegisterBank;
 use std::time::{Duration, Instant};
 
+#[cfg(all(windows, feature = "wddm"))]
+mod first_use;
+
+#[cfg(all(windows, feature = "wddm"))]
+mod dispatch_first;
+
+#[cfg(all(windows, feature = "wddm"))]
+mod ib_capacity;
+
 /// How long the waiters may take to reach their wait, and to finish once the label is written,
 /// before the case counts as blocked and the CPU writes the label itself: together well under the
 /// two-second TDR delay.

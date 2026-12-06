@@ -592,6 +592,10 @@ impl QueueUses {
         }
         true
     }
+
+    fn idle_on(&self, queue: QueueKind) -> bool {
+        self.last[queue.index()].get().is_none_or(|(fence, serial)| fence.current().is_some_and(|done| done >= serial))
+    }
 }
 
 /// Buffers a run of submissions all use, held and tracked as one, so that what a submission costs
@@ -683,6 +687,10 @@ impl Allocation {
 
     fn idle(&self) -> bool {
         self.uses.idle() && self.sets.borrow().iter().filter_map(Weak::upgrade).all(|set| set.uses.idle())
+    }
+
+    fn idle_on(&self, queue: QueueKind) -> bool {
+        self.uses.idle_on(queue) && self.sets.borrow().iter().filter_map(Weak::upgrade).all(|set| set.uses.idle_on(queue))
     }
 
     /// Adds `set` to the sets this allocation is in, forgetting those already gone: a set outlives
@@ -1437,6 +1445,7 @@ impl HwQueue {
     /// are not preemptible in the middle either: mid-buffer preemption needs a context save
     /// area in the IB records, and without one the queue did not resume.
     fn submit_images(&mut self, preamble: &[u32], images: &[Vec<u32>], held: Held) -> Result<u64> {
+        AmdPrivateAbi.validate_ib_count(images.len() + usize::from(!preamble.is_empty()))?;
         let polled = std::time::Instant::now();
         self.poll();
         self.session.queue_timings.borrow_mut().poll_nanos += polled.elapsed().as_nanos();
@@ -2348,6 +2357,7 @@ impl Device {
     /// A stable resident set plus private allocations used only by this submission. The extras
     /// get their own fence uses and are retained without rebuilding or walking the shared set.
     pub fn queue_images_after_with_extra(&mut self, queue: QueueKind, preamble: &[u32], images: &[Vec<u32>], targets: &Rc<TargetSet>, extra: &[&Buffer]) -> Result<u64> {
+        AmdPrivateAbi.validate_ib_count(images.len() + usize::from(!preamble.is_empty()))?;
         self.session.healthy()?;
         self.settle_paging()?;
         if !Rc::ptr_eq(&self.session, &targets.session) {

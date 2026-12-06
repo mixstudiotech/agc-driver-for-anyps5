@@ -140,6 +140,8 @@ pub struct LoweredBlock {
     pub instructions: Vec<Instruction>,
     /// Computed jumps may enter the block through the dispatch stub.
     pub dynamic_entry: bool,
+    /// Guest PC mapped to this dynamic landing pad instead of its host-only block label.
+    pub dispatch_pc: Option<u32>,
     /// The entry label of the subroutine the block is part of ([`crate::encode::outline`]): its
     /// `s_setpc_b64` returns to whatever follows a call of that label.
     pub routine: Option<u32>,
@@ -199,11 +201,13 @@ impl LoweredProgram {
                 guest_pc,
                 instructions: Vec::new(),
                 dynamic_entry: false,
+                dispatch_pc: None,
                 routine,
                 continues,
             };
             let mut current = part(block.guest_pc, block.continues);
             current.dynamic_entry = block.dynamic_entry;
+            current.dispatch_pc = block.dispatch_pc;
             for inst in block.instructions {
                 let label = (LOCAL_LABEL_BASE..PROLOGUE_LABEL).contains(&inst.pc);
                 if label && !current.instructions.is_empty() {
@@ -355,6 +359,7 @@ pub struct Lowerer {
 #[derive(Clone, Copy)]
 struct Shared<'a> {
     dispatch: Option<u8>,
+    dispatch_spill: Option<computed::DispatchSpill>,
     /// The program's link cell, when its dispatch stub is the wide one.
     link_cell: Option<crate::link_requests::LinkCell>,
     /// The VGPR whose lanes hold spilled SGPRs ([`spill`]).
@@ -396,6 +401,7 @@ pub(crate) struct Ctx<'r> {
     pub flow: &'r ComputedFlow,
     /// First of the [`DISPATCH_SGPRS`] SGPRs, when the program has dynamic jumps.
     pub dispatch: Option<u8>,
+    dispatch_spill: Option<computed::DispatchSpill>,
     /// Targets without a scratch wave offset: the guest pcs of the buffer accesses it
     /// addresses, the private segment ([`wave_offset`]).
     pub private: &'r std::collections::BTreeSet<u32>,
@@ -753,25 +759,22 @@ impl Lowerer {
         if spill_vgpr.is_none() && target.is_gfx11_plus() && regs.free_sgprs() < headroom {
             spill_vgpr = regs.reserve_program_vgprs(1).ok();
         }
-        // The dispatch stub's SGPRs are transient ones, or the last few when the program's
-        // own end too high for those.
-        let mut link_cell = self.link_cell.filter(|_| target != TargetIsa::Gfx1013 && ir.flow.has_dynamic_jumps());
-        let dispatch = match ir.flow.has_dynamic_jumps() {
-            true => {
-                let mut take = |count: u8| regs.scratch_sgprs(count).or_else(|| regs.top_sgprs(count));
-                // A program with a link cell takes the wide stub, which keeps the target; one
-                // without room for it goes without the cell.
-                match (ir.layout.regions.is_empty(), link_cell) {
-                    (true, None) => take(DISPATCH_SGPRS),
-                    (true, Some(_)) => take(LINKED_DISPATCH_SGPRS).or_else(|| {
-                        link_cell = None;
-                        take(DISPATCH_SGPRS)
-                    }),
-                    (false, _) => take(LINKED_DISPATCH_SGPRS),
-                }
+        let link_cell = self.link_cell.filter(|_| target != TargetIsa::Gfx1013 && ir.flow.has_dynamic_jumps());
+        let mut dispatch_spill = None;
+        let dispatch = if ir.flow.has_dynamic_jumps() {
+            let count = if ir.layout.regions.is_empty() && link_cell.is_none() { DISPATCH_SGPRS } else { LINKED_DISPATCH_SGPRS };
+            // A failed transient allocation must not close the persistent-VGPR reservation phase.
+            let mut trial = regs.clone();
+            if let Some(sgpr) = trial.scratch_sgprs(count).or_else(|| trial.top_sgprs(count)) {
+                *regs = trial;
+                Some(sgpr)
+            } else {
+                let vgpr = regs.reserve_program_vgprs(1)?;
+                let sgpr = regs.borrow_sgprs(count).ok_or(CompileError::Unsupported)?;
+                dispatch_spill = Some(computed::DispatchSpill { vgpr, count });
+                Some(sgpr)
             }
-            false => None,
-        };
+        } else { None };
         let layout = CodeLayout {
             base: ir.layout.base.or(self.guest_code_address),
             own_bytes: if ir.layout.own_bytes == 0 {
@@ -799,6 +802,7 @@ impl Lowerer {
             .then(|| Liveness::of(ir, wave64));
         let shared = Shared {
             dispatch,
+            dispatch_spill,
             link_cell,
             spill_vgpr,
             keep_dead: self.spilling == Spilling::Checked,
@@ -958,6 +962,25 @@ impl Lowerer {
             program.dispatch = Some(DispatchTable {
                 words: ir.code_words as u32,
             });
+            if dispatch_spill.is_some() {
+                let mut pads = Vec::new();
+                for block in program.blocks.iter_mut().filter(|block| block.dynamic_entry) {
+                    let mut pad = self.context(regs, WaitTracker::new(false), mode, ir, shared);
+                    let label = pad.fresh_label();
+                    pad.restore_dispatch(origin)?;
+                    pad.branch(origin, block.guest_pc)?;
+                    block.dynamic_entry = false;
+                    pads.push(LoweredBlock {
+                        guest_pc: label,
+                        instructions: pad.out,
+                        dynamic_entry: true,
+                        dispatch_pc: Some(block.guest_pc),
+                        ..LoweredBlock::default()
+                    });
+                }
+                // The miss stub ends the wave: ordinary fallthrough never enters a restore pad.
+                program.blocks.extend(pads);
+            }
         } else if ir.flow.has_dynamic_jumps() {
             let jump = ir.flow.jumps.keys().next().copied().unwrap_or(0);
             let inst = ir.instruction_at(jump).map(|i| &ir.instructions[i]);
@@ -1017,6 +1040,7 @@ impl Lowerer {
             descriptor_uses: &ir.metadata.descriptor_uses,
             flow: &ir.flow,
             dispatch: shared.dispatch,
+            dispatch_spill: shared.dispatch_spill,
             private: shared.private,
             descriptors: shared.descriptors,
             descriptor_cache: DescriptorCache::default(),

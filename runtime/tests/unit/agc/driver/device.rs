@@ -37,19 +37,23 @@ fn concurrent_submits_wait_for_their_own_acceptance() {
 struct WakeEngine {
     wake: Arc<WakeEvent>,
     arm: Box<dyn FnMut() -> bool>,
+    sync: Box<dyn FnMut() -> Result<()>>,
+    take: Box<dyn FnMut(&Submission) -> Result<()>>,
+    poll: Box<dyn FnMut() -> Result<()>>,
+    busy: bool,
 }
 
 impl Engine for WakeEngine {
-    fn submit(&mut self, _: &Submission) -> Result<()> { Ok(()) }
-    fn poll(&mut self) -> Result<()> { Ok(()) }
-    fn busy(&self) -> bool { true }
+    fn submit(&mut self, submission: &Submission) -> Result<()> { (self.take)(submission) }
+    fn poll(&mut self) -> Result<()> { (self.poll)() }
+    fn busy(&self) -> bool { self.busy }
     fn wake_event(&self) -> Option<Arc<WakeEvent>> { Some(self.wake.clone()) }
     fn arm_wake(&mut self) -> bool { (self.arm)() }
-    fn release(&mut self, _: GuestRange, reply: SyncSender<bool>) { let _ = reply.send(false); }
+    fn release(&mut self, _: GuestRange, reply: SyncSender<bool>) -> Result<()> { let _ = reply.send(false); Ok(()) }
     fn cached_windows(&self) -> Arc<CachedWindows> { Arc::new(CachedWindows::new(0, 0)) }
     fn rinse(&mut self, _: SyncSender<()>) -> Result<()> { Ok(()) }
     fn wait_idle(&mut self) -> Result<()> { Ok(()) }
-    fn synchronize(&mut self) -> Result<()> { Ok(()) }
+    fn synchronize(&mut self) -> Result<()> { (self.sync)() }
     fn adapter(&self) -> (u32, i32) { (0, 0) }
     fn close(&mut self) {}
     fn fail(&mut self, _: &Error) {}
@@ -64,7 +68,40 @@ impl Engine for WakeEngine {
 }
 
 fn wake_worker(wake: Arc<WakeEvent>, arm: impl FnMut() -> bool + 'static) -> Worker {
-    Worker::new(Box::new(WakeEngine { wake, arm: Box::new(arm) }), Arc::default(), Arc::default())
+    Worker::new(Box::new(WakeEngine { wake, arm: Box::new(arm), sync: Box::new(|| Ok(())),
+        take: Box::new(|_| Ok(())), poll: Box::new(|| Ok(())), busy: true }), Arc::default(), Arc::default())
+}
+
+#[test]
+fn busy_mapping_synchronization_keeps_submissions_ordered_and_still_polls() {
+    use std::{cell::{Cell, RefCell}, rc::Rc};
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let attempts = Rc::new(Cell::new(0));
+    let sync_events = events.clone();
+    let take_events = events.clone();
+    let poll_events = events.clone();
+    let engine = WakeEngine {
+        wake: Arc::new(WakeEvent::new().unwrap()), arm: Box::new(|| false), busy: false,
+        sync: Box::new(move || {
+            sync_events.borrow_mut().push(0);
+            let before = attempts.replace(attempts.get() + 1);
+            if before == 0 { Err(Error::new(ErrorKind::Busy, "mapping transaction pending")) } else { Ok(()) }
+        }),
+        take: Box::new(move |submission| { take_events.borrow_mut().push(submission.address); Ok(()) }),
+        poll: Box::new(move || { poll_events.borrow_mut().push(1); Ok(()) }),
+    };
+    let mut worker = Worker::new(Box::new(engine), Arc::default(), Arc::default());
+    worker.submissions.extend([Submission { queue: 0, address: 0x1000, dwords: 8 },
+        Submission { queue: 1, address: 0x2000, dwords: 16 }]);
+    worker.advance();
+    assert!(!worker.failed);
+    assert_eq!(worker.submissions.len(), 2);
+    assert!(worker.busy(), "pending mappings must retain bounded polling even with no running batch");
+    assert_eq!(*events.borrow(), [0, 1]);
+    worker.advance();
+    assert!(!worker.failed);
+    assert!(worker.submissions.is_empty());
+    assert_eq!(*events.borrow(), [0, 1, 0, 0x1000, 0x2000, 1]);
 }
 
 #[test]

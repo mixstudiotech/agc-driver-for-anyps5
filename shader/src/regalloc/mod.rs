@@ -609,6 +609,17 @@ impl RegisterAllocator {
         Some(base as u8)
     }
 
+    /// A pair-aligned block below the translation's persistent SGPRs. The caller must save
+    /// every value before borrowing it and restore it before guest code resumes.
+    pub fn borrow_sgprs(&mut self, count: u8) -> Option<u8> {
+        if count == 0 { return None; }
+        let upper = self.reserved_from.unwrap_or(SGPR_LIMIT).min(SGPR_LIMIT);
+        let base = upper.checked_sub(u16::from(count))? & !1;
+        self.scratch_used = true;
+        self.sgpr_high_water = self.sgpr_high_water.max(base + u16::from(count));
+        Some(base as u8)
+    }
+
     pub fn target(&self) -> TargetIsa {
         self.target
     }

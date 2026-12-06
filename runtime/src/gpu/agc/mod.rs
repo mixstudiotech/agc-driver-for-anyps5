@@ -128,6 +128,10 @@ impl Amd {
 }
 
 impl Target for Amd {
+    fn compiled_shaders(&self) -> u64 {
+        self.shared.programs.get().map_or(0, |programs| programs.programs.compiled_shaders())
+    }
+
     #[cfg(any(all(feature = "wddm", target_os = "windows"), all(feature = "libdrm-amdgpu", target_os = "linux")))]
     fn open(&self, flips: Arc<crate::agc::driver::flips::Flips>, arena: Arc<crate::agc::driver::anyps5::Anyps5>) -> Result<Box<dyn crate::agc::driver::device::Engine>> {
         Ok(Box::new(device::HostDevice::open(self, flips, arena)?))

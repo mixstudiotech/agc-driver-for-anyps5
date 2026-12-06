@@ -5,6 +5,9 @@ mod upload;
 mod execution;
 mod flips;
 mod writer;
+mod invalidation;
+mod partial;
+mod tail_release;
 
 use agcdrv::agc::driver::memory::Imports;
 use agcdrv::amd::{
@@ -123,7 +126,14 @@ impl Texture {
                 }
             }
         }
-        let mut expected = guest.clone();
+        let expected = self.host_texels(&guest, &guest)?;
+        assert!(guest != expected, "the host and guest layouts must differ");
+        Ok((guest, expected))
+    }
+
+    fn host_texels(&self, guest: &[u8], previous: &[u8]) -> Outcome<Vec<u8>> {
+        let mut expected = previous.to_vec();
+        let desc = self.guest.desc();
         for mip in 0..desc.mip_levels {
             for y in 0..desc.height.div_ceil(1 << mip) {
                 for x in 0..desc.width.div_ceil(1 << mip) {
@@ -133,9 +143,33 @@ impl Texture {
                 }
             }
         }
-        assert!(guest != expected, "the host and guest layouts must differ");
-        Ok((guest, expected))
+        Ok(expected)
     }
+}
+
+#[test]
+fn refresh_oracle_preserves_padding_and_changes_every_addressed_texel() -> Outcome<()> {
+    let texture = Texture::new()?;
+    let (_, old) = texture.pattern(0x1357_2401)?;
+    let (guest, raw_initialized) = texture.pattern(0x2468_3502)?;
+    let refreshed = texture.host_texels(&guest, &old)?;
+    let mut addressed = vec![false; old.len()];
+    let desc = texture.host.desc();
+    for mip in 0..desc.mip_levels {
+        for y in 0..desc.height.div_ceil(1 << mip) {
+            for x in 0..desc.width.div_ceil(1 << mip) {
+                let at = texture.host.element_offset(x, y, 0, mip)? as usize;
+                addressed[at..at + 4].fill(true);
+                assert_eq!(&refreshed[at..at + 4], &raw_initialized[at..at + 4]);
+            }
+        }
+    }
+    assert!(!addressed[0], "the observed legacy mismatch was padding, not a texel");
+    assert_ne!(old[0], raw_initialized[0]);
+    for (at, &is_texel) in addressed.iter().enumerate() {
+        if !is_texel { assert_eq!(refreshed[at], old[at]); }
+    }
+    Ok(())
 }
 
 struct Trial {
@@ -331,7 +365,8 @@ fn converts_reports_rewrites_and_restores_the_alias() -> Outcome<()> {
     );
     assert!(trial.knows(lod_view));
 
-    let (changed, expected) = trial.texture.pattern(0x2468_3502)?;
+    let (changed, _) = trial.texture.pattern(0x2468_3502)?;
+    let expected = trial.texture.host_texels(&changed, &expected)?;
     // SAFETY: the first graphics read and the conversion it waited for have completed.
     unsafe { trial.upload.write(&changed)? };
     assert!(
@@ -347,7 +382,9 @@ fn converts_reports_rewrites_and_restores_the_alias() -> Outcome<()> {
         ..Texture::DESC
     })?;
     assert_eq!(recycled.range(), range);
-    let (raw, expected) = recycled.pattern(0x3579_4603)?;
+    let (raw, _) = recycled.pattern(0x3579_4603)?;
+    let old_layout_refresh = trial.texture.host_texels(&raw, &expected)?;
+    let expected = recycled.host_texels(&raw, &old_layout_refresh)?;
     // SAFETY: the prior read and its refresh have finished.
     unsafe { trial.upload.write(&raw)? };
     assert!(
@@ -394,7 +431,8 @@ fn graphics_and_compute_wait_for_the_boundary_copy() -> Outcome<()> {
     assert!(trial.boundary(1)?.is_some());
     trial.compare(&gfx, &old_copy)?;
 
-    let (changed, expected) = trial.texture.pattern(0x5678_cd02)?;
+    let (changed, _) = trial.texture.pattern(0x5678_cd02)?;
+    let expected = trial.texture.host_texels(&changed, &old_copy)?;
     // SAFETY: the initial conversion and read have finished.
     unsafe { trial.upload.write(&changed)? };
     let mut gate = trial
