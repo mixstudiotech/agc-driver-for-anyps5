@@ -1,10 +1,12 @@
-//! What each Agc module exports (PLAN P3.4, decisions D3, D7): the SDK functions the runtime DLL
+//! What each Agc module exports: the SDK functions the runtime DLL
 //! implements, by the module titles import them from. `agc::shell` turns each list into a
 //! shell whose exports are the functions' NIDs, forwarding to the runtime DLL's functions of the
 //! same names.
 
 /// The runtime DLL, as shells name it.
 pub const RUNTIME_DLL: &str = "agcdrv.dll";
+/// The runtime on Linux, as ELF shells need it (`agc::shell_elf`).
+pub const RUNTIME_SO: &str = "libagcdrv.so";
 /// The module part of a forwarder (`agcdrv.symbol`).
 pub const RUNTIME_MODULE: &str = "agcdrv";
 /// The runtime export a shell imports, so the loader loads the runtime from the shell's directory.
@@ -28,7 +30,7 @@ impl Module {
     }
 }
 
-/// The five Agc modules (D3). The lists grow as the functions move into the runtime.
+/// The five Agc modules and the implemented exports in each.
 pub const MODULES: &[Module] = &[
     Module { file: "libSceAgc.prx", groups: &[super::abi::REGISTERS, super::abi::commands::COMMANDS, super::abi::commands::UNSUPPORTED_COMMANDS, super::abi::draw::DRAWS, super::abi::misc::MISC, super::abi::shader::SHADERS, super::abi::fusion::FUSION, super::abi::patch::PATCHES] },
     Module { file: "libSceAgcDriver.prx", groups: super::driver::abi::GROUPS },

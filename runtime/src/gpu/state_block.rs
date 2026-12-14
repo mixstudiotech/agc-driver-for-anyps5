@@ -1,4 +1,4 @@
-//! The per-submission gfx11.5 state block. Every host submission starts with it and assumes
+//! Graphics and compute state. The original gfx11.5 path follows. Every host submission starts with it and assumes
 //! nothing from earlier submissions: no CLEAR_STATE, no register shadowing (CONTEXT_CONTROL
 //! with only the update-enable bits), plain SET_CONTEXT_REG on this APU, and gfx11.5 values
 //! where radv-on-WDDM would program gfx11.0 ones (binning mode 3, no ping-pong bin order).
@@ -11,7 +11,36 @@ use super::{
     packets::{event, gcr, PacketStream},
     regs::*,
 };
-use crate::{Error, Result};
+use crate::{agc::cmd::HostGeneration, amd::defs::gfx12 as gfx12_regs, Error, Result};
+use super::target::GpuProperties;
+
+mod gfx12;
+pub(crate) use gfx12::ge_rings;
+
+/// Mesa ac_gpu_info: position/primitive storage scales with the square of the SE count.
+/// The attribute descriptor covers only the first region.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RingLayout {
+    pub position_offset: u32,
+    pub primitive_offset: u32,
+    pub bytes: u32,
+}
+
+impl RingLayout {
+    const POSITION_PER_SE: u32 = 16384 * 16;
+    const PRIMITIVE_PER_SE: u32 = 16368 * 4;
+
+    pub fn new(gpu: &GpuProperties) -> Result<Self> {
+        gpu.validate()?;
+        let se = gpu.shader_engines;
+        let position_offset = ATTRIBUTE_RING_BYTES_PER_SE * se;
+        let scale = if gpu.host == HostGeneration::Gfx12 { se * se } else { 0 };
+        let primitive_offset = position_offset + (Self::POSITION_PER_SE * scale).next_multiple_of(65536);
+        let bytes = primitive_offset + (Self::PRIMITIVE_PER_SE * scale).next_multiple_of(65536);
+        Ok(Self { position_offset, primitive_offset, bytes })
+    }
+}
+
 
 /// gfx1151 topology as the KMD reports it on the 8060S.
 pub const SHADER_ENGINES: u32 = 2;
@@ -30,14 +59,13 @@ const RSRC3_PS: u32 = 0x007f_03ff;
 const RSRC4_PS: u32 = 0;
 const RSRC3_HS: u32 = 0xffff_003f;
 const RSRC4_HS: u32 = 0x0000_ffff;
-/// Compute may use every CU of the first two SEs.
-const ALL_CUS: u32 = 0xffff_ffff;
 
 /// Where the attribute ring lives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AttributeRing {
     pub address: u64,
     pub bytes_per_se: u32,
+    pub shader_engines: u32,
 }
 
 impl AttributeRing {
@@ -50,11 +78,12 @@ impl AttributeRing {
         Ok(Self {
             address,
             bytes_per_se: ATTRIBUTE_RING_BYTES_PER_SE,
+            shader_engines: SHADER_ENGINES,
         })
     }
 
     pub fn total_bytes(&self) -> u32 {
-        self.bytes_per_se * SHADER_ENGINES
+        self.bytes_per_se * self.shader_engines
     }
 
     /// SPI_ATTRIBUTE_RING_BASE.
@@ -69,21 +98,6 @@ impl AttributeRing {
         ((self.bytes_per_se >> ATTRIBUTE_RING_BASE_SHIFT) - 1) | L1_POLICY
     }
 
-    /// The gfx11 V# translated NGG shaders store parameters through: 16-byte swizzle,
-    /// index stride 32, 32_32_32_32_FLOAT, STRIDE = 16 bytes per exported parameter.
-    pub fn descriptor(&self, parameters: u32) -> [u32; 4] {
-        const SWIZZLE_16_BYTES: u32 = 3 << 30;
-        const DST_SEL_XYZW: u32 = 0xfac;
-        const FORMAT_32_32_32_32_FLOAT: u32 = 63 << 12;
-        const INDEX_STRIDE_32: u32 = 2 << 21;
-        let stride = 16u32.saturating_mul(parameters.max(1));
-        [
-            self.address as u32,
-            crate::amd::descriptors::buffer_word1(self.address, stride) | SWIZZLE_16_BYTES,
-            self.total_bytes(),
-            DST_SEL_XYZW | FORMAT_32_32_32_32_FLOAT | INDEX_STRIDE_32,
-        ]
-    }
 }
 
 /// PA_SC_TILE_STEERING_OVERRIDE for gfx11/gfx11.5. Mesa writes the kernel's value
@@ -93,17 +107,11 @@ impl AttributeRing {
 /// `references/mesa-wddm` never fills it. Nothing derives from chip topology.
 pub const TILE_STEERING_OVERRIDE: u32 = 0;
 
-/// PA_RATE_CNTL (VERTEX_RATE [3:0], PRIM_RATE [7:4]). radv, radeonsi and `ac_*` never write it
-/// on any gfx level, so Mesa runs with the gfx11 clear-state value the kernel loads at queue
-/// start: 0 (`clearstate_gfx11.h`, `gfx11_SECT_CONTEXT_def_2` entry for 0xa188, emitted by
-/// `gfx_v11_0_cp_gfx_start`). RS64 firmware does not shadow it (`ac_shadowed_regs.c:652`), so
-/// every submission writes it.
-pub const RATE_CNTL: u32 = 0;
-
 /// Inputs of the state block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StateBlockConfig {
     pub attribute_ring: AttributeRing,
+    pub gpu: GpuProperties,
     /// TA_BC_BASE_ADDR / TA_CS_BC_BASE_ADDR (0 without a border-colour table).
     pub border_color_address: u64,
     /// PA_SC_TILE_STEERING_OVERRIDE, [`TILE_STEERING_OVERRIDE`] unless a KMD reports another.
@@ -117,9 +125,20 @@ pub struct StateBlockConfig {
 }
 
 impl StateBlockConfig {
+    pub fn for_gpu(gpu: GpuProperties, address: u64) -> Result<Self> {
+        let layout = RingLayout::new(&gpu)?;
+        let mut ring = AttributeRing::new(address)?;
+        if address >= (1 << 48) || address + u64::from(layout.bytes) > (1 << 48) {
+            return Err(Error::invalid("GE rings exceed the 48-bit GPU address space"));
+        }
+        ring.shader_engines = gpu.shader_engines;
+        Ok(Self { gpu, ..Self::new(ring) })
+    }
+
     pub fn new(attribute_ring: AttributeRing) -> Self {
         Self {
             attribute_ring,
+            gpu: GpuProperties::GFX1151,
             border_color_address: 0,
             tile_steering_override: TILE_STEERING_OVERRIDE,
             rate_cntl: None,
@@ -130,16 +149,29 @@ impl StateBlockConfig {
 
 }
 
+/// The direct GFX12 queue programs its rings in the restore preamble.
+pub(crate) fn shadowed(config: &StateBlockConfig) -> Result<PacketStream> {
+    if config.gpu.host == HostGeneration::Gfx12 {
+        gfx12::graphics(config, false)
+    } else {
+        build(config)
+    }
+}
+
 /// Builds the state block. The draw that follows must still program its own pipeline,
 /// viewport, scissor and render-target registers.
 pub fn build(config: &StateBlockConfig) -> Result<PacketStream> {
+    config.gpu.validate()?;
+    if config.gpu.host == HostGeneration::Gfx12 {
+        return gfx12::graphics(config, true);
+    }
     let mut s = PacketStream::new();
     s.context_control_no_shadowing()?;
     emit_shader_defaults(&mut s)?;
     emit_context_defaults(&mut s, config)?;
     emit_ge_defaults(&mut s)?;
     if config.occlusion_counters {
-        s.pixel_pipe_stat_control(RENDER_BACKENDS)?;
+        s.pixel_pipe_stat_mask(config.gpu.render_backend_mask)?;
     }
     emit_late_defaults(&mut s)?;
     emit_compute_defaults(&mut s, config)?;
@@ -237,7 +269,8 @@ fn emit_late_defaults(s: &mut PacketStream) -> Result<()> {
 /// The block for a compute queue: the compute defaults and a cache invalidation, without the
 /// context, user-config and graphics-pipe state a compute queue refuses.
 pub fn build_compute(config: &StateBlockConfig) -> Result<PacketStream> {
-    let mut s = PacketStream::new_compute();
+    config.gpu.validate()?;
+    let mut s = PacketStream::for_host(config.gpu.host, true);
     emit_compute_defaults(&mut s, config)?;
     s.event_write(event::CS_PARTIAL_FLUSH, event::INDEX_PARTIAL_FLUSH)?;
     s.acquire_mem_global(gcr::INVALIDATE_ALL)?;
@@ -255,16 +288,35 @@ fn emit_compute_defaults(s: &mut PacketStream, config: &StateBlockConfig) -> Res
             ],
         )?;
     }
-    emit_compute_registers(s)
+    emit_compute_registers(s, &config.gpu)
+}
+
+pub(crate) fn compute_masks(s: &mut PacketStream, gpu: &GpuProperties) -> Result<()> {
+    let masks = &gpu.compute_masks;
+    s.set_run(COMPUTE_STATIC_THREAD_MGMT_SE0, &masks[..2])?;
+    s.set_run(COMPUTE_STATIC_THREAD_MGMT_SE2, &masks[2..4])?;
+    if gpu.host == HostGeneration::Gfx12 {
+        s.set(HostRegister::new(gfx12_regs::COMPUTE_STATIC_THREAD_MGMT_SE8::OFFSET), 0)?;
+    }
+    s.set_run(COMPUTE_STATIC_THREAD_MGMT_SE4, &masks[4..])
 }
 
 /// The COMPUTE_* SH defaults of rows 105-124.
-fn emit_compute_registers(s: &mut PacketStream) -> Result<()> {
+fn emit_compute_registers(s: &mut PacketStream, gpu: &GpuProperties) -> Result<()> {
+    if gpu.host == HostGeneration::Gfx12 {
+        // ac_cmdbuf.c: gfx12_init_compute_preamble_state. No gfx11 DISPATCH_INTERLEAVE.
+        s.set(HostRegister::new(gfx12_regs::COMPUTE_PERFCOUNT_ENABLE::OFFSET), 0)?;
+        s.set_run(COMPUTE_PGM_HI, &[0; 3])?;
+        compute_masks(s, gpu)?;
+        s.set_run(COMPUTE_USER_ACCUM, &[0; 4])?;
+        s.set(COMPUTE_DISPATCH_TUNNEL, 0)?;
+        return s.set_run(COMPUTE_START, &[0; 3]);
+    }
     s.set(COMPUTE_PGM_HI, 0)?;
-    s.set_run(COMPUTE_STATIC_THREAD_MGMT_SE0, &[ALL_CUS, ALL_CUS])?;
-    s.set_run(COMPUTE_STATIC_THREAD_MGMT_SE2, &[0, 0])?;
+    s.set_run(COMPUTE_STATIC_THREAD_MGMT_SE0, &gpu.compute_masks[..2])?;
+    s.set_run(COMPUTE_STATIC_THREAD_MGMT_SE2, &gpu.compute_masks[2..4])?;
     s.set_run(COMPUTE_USER_ACCUM, &[0; 4])?;
-    s.set_run(COMPUTE_STATIC_THREAD_MGMT_SE4, &[0; 4])?;
+    s.set_run(COMPUTE_STATIC_THREAD_MGMT_SE4, &gpu.compute_masks[4..])?;
     s.set(COMPUTE_DISPATCH_INTERLEAVE, 0x40)?;
     s.set(COMPUTE_DISPATCH_TUNNEL, 0)?;
     s.set_run(COMPUTE_START, &[0, 0, 0])
@@ -274,6 +326,11 @@ fn emit_compute_registers(s: &mut PacketStream) -> Result<()> {
 fn emit_attribute_ring(s: &mut PacketStream, ring: &AttributeRing) -> Result<()> {
     s.release_mem_pws_bottom_of_pipe()?;
     s.acquire_mem_pws_wait()?;
+    emit_attribute_registers(s, ring)
+}
+
+/// Queue preambles already wait on the bottom-of-pipe timestamp.
+fn emit_attribute_registers(s: &mut PacketStream, ring: &AttributeRing) -> Result<()> {
     s.set_run(
         SPI_GS_THROTTLE_CNTL1,
         &[
@@ -286,7 +343,7 @@ fn emit_attribute_ring(s: &mut PacketStream, ring: &AttributeRing) -> Result<()>
 }
 
 /// Rows 137-139 load radv's descriptor pointer into the merged-stage s[0:1] registers. The
-/// native path has no such table yet; the pointers are cleared so no earlier value survives.
+/// driver does not use that table, so the preamble clears those registers.
 fn emit_user_data_pointers(s: &mut PacketStream) -> Result<()> {
     s.set_run(SPI_SHADER_PGM_LO_GS, &[0, 0])?;
     s.set_run(SPI_SHADER_PGM_LO_HS, &[0, 0])

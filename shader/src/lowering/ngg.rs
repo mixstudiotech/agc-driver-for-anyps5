@@ -92,6 +92,8 @@ pub(crate) struct Deferred {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct NggPlan {
+    /// The guest produces its own 10-bit primitive fields. Passthrough keeps host v0.
+    pub repack_primitive: bool,
     pub ring: Option<Ring>,
     pub deferred: Option<Deferred>,
     /// Lanes at the top of the spill VGPR the plan keeps values in.
@@ -112,10 +114,15 @@ impl NggPlan {
         regs: &mut RegisterAllocator,
         wave64: bool,
         ring: Option<AttributeRingAbi>,
+        es_input: crate::EsInput,
         spill: bool,
     ) -> Result<Self, CompileError> {
         let param_count = ir.metadata.exports.param_count();
-        let mut plan = Self::default();
+        let mut plan = Self {
+            repack_primitive: regs.target().is_gfx12()
+                && matches!(es_input, crate::EsInput::Geometry4 | crate::EsInput::Mesh1d),
+            ..Self::default()
+        };
         let (Some(ring), true) = (ring, param_count > 0) else {
             return Ok(plan);
         };
@@ -146,31 +153,30 @@ impl NggPlan {
             vertex,
             words: crate::ngg::ring_descriptor(ring, param_count),
         });
-        if params_follow_done_position(ir) {
-            let done: Vec<&Export> = ir
+        let continuation = after_done_position(ir);
+        if continuation.parameters {
+            let done: Vec<(&Instruction, &Export)> = ir
                 .blocks
                 .iter()
                 .filter(|b| b.reachable)
                 .flat_map(|b| &ir.instructions[b.instructions()])
-                .filter_map(export)
-                .filter(|e| is_done_position(e))
+                .filter_map(|inst| export(inst).filter(|e| is_done_position(e)).map(|e| (inst, e)))
                 .collect();
-            let Some(&&first_done) = done.first() else {
+            let Some(&(done_inst, first_done)) = done.first() else {
                 return Ok(plan);
             };
-            let leaves = ir.flow.jumps.values().any(|t| *t == JumpTarget::External);
-            if leaves {
+            if continuation.external {
                 return Err(unsupported(
-                    first,
+                    done_inst,
                     target,
                     "a deferred done position export cannot follow a jump out of the program",
                 ));
             }
-            if done.iter().any(|e| {
+            if done.iter().any(|(_, e)| {
                 (e.target, e.en, e.compr) != (first_done.target, first_done.en, first_done.compr)
             }) {
                 return Err(unsupported(
-                    first,
+                    done_inst,
                     target,
                     "deferring done position exports with different targets or channels",
                 ));
@@ -197,11 +203,34 @@ impl NggPlan {
     }
 }
 
-/// Whether a parameter export can run after a done position export: later in its block or in
-/// a block reachable from it. Computed jumps make every block reachable.
-fn params_follow_done_position(ir: &ShaderIr) -> bool {
-    let has_param =
-        |range: &[Instruction]| range.iter().filter_map(export).any(|e| is_param(e.target));
+#[derive(Default)]
+struct Continuation {
+    parameters: bool,
+    external: bool,
+}
+
+/// What can execute after a done position export. An external fetch call before that export
+/// does not make the continuation leave the program, and returns have bounded destinations.
+fn after_done_position(ir: &ShaderIr) -> Continuation {
+    let mut result = Continuation::default();
+    let inspect = |range: &[Instruction], result: &mut Continuation| {
+        result.parameters |= range.iter().filter_map(export).any(|e| is_param(e.target));
+        result.external |= range.iter().any(|inst| ir.flow.jumps.get(&inst.pc) == Some(&JumpTarget::External));
+    };
+    let block_at = |pc| ir.blocks.iter().position(|block| block.start_pc == pc);
+    let returns: Vec<_> = ir.instructions.iter().filter(|inst| inst.has_flag(flag::CALL))
+        .filter_map(|inst| block_at(inst.pc + 4 * inst.word_count() as u32)).collect();
+    let regions: Vec<_> = ir.layout.regions.iter().filter_map(|region| block_at(region.start)).collect();
+    let follow = |id: usize, work: &mut Vec<usize>| {
+        let block = &ir.blocks[id];
+        work.extend(&block.successors);
+        match ir.flow.jumps.get(&ir.instructions[block.end - 1].pc) {
+            Some(JumpTarget::Return) => work.extend(&returns),
+            Some(JumpTarget::External) => work.extend(&regions),
+            Some(JumpTarget::Open) => work.extend(ir.blocks.iter().filter(|block| block.reachable).map(|block| block.id)),
+            _ => {}
+        }
+    };
     let mut seen = vec![false; ir.blocks.len()];
     let mut work: Vec<usize> = Vec::new();
     for block in ir.blocks.iter().filter(|b| b.reachable) {
@@ -210,10 +239,8 @@ fn params_follow_done_position(ir: &ShaderIr) -> bool {
             .iter()
             .position(|i| export(i).is_some_and(is_done_position))
         {
-            if ir.flow.has_dynamic_jumps() || has_param(&insts[at + 1..]) {
-                return true;
-            }
-            work.extend(&block.successors);
+            inspect(&insts[at + 1..], &mut result);
+            follow(block.id, &mut work);
         }
     }
     while let Some(id) = work.pop() {
@@ -221,15 +248,104 @@ fn params_follow_done_position(ir: &ShaderIr) -> bool {
             continue;
         }
         let block = &ir.blocks[id];
-        if has_param(&ir.instructions[block.instructions()]) {
-            return true;
-        }
-        work.extend(&block.successors);
+        inspect(&ir.instructions[block.instructions()], &mut result);
+        follow(id, &mut work);
     }
-    false
+    result
 }
 
 impl Ctx<'_> {
+    /// Direct mesh dispatch replaces the guest vertex and instance inputs.
+    /// The compiler derives local ID from the lane and wave, so v0 does
+    /// not carry the guest primitive. Read s4 before the guest overwrites it.
+    pub(super) fn mesh_inputs(&mut self, inst: &Instruction, live: u128) -> Result<(), CompileError> {
+        use Operand::{InlineInt as k, Sgpr as s, Vgpr as v};
+        for (dst, shift) in [(5, 0), (6, 16)] {
+            if live & (1 << dst) != 0 {
+                let fields = Vop3::new(v(dst), [s(4), k(shift), k(16)]);
+                self.lower_gfx1013(inst, F::Vop3, opcodes::VOP3_BFE_U32, Fields::Vop3(fields))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// gfx12 v0 carries three vertex indices at 0, 9, 18. The guest expects
+    /// DWORD offsets in 16-bit halves of v0/v1. Save PrimitiveID first in
+    /// ngg_input_vgprs, then consume the high fields before overwriting v0.
+    pub(super) fn geometry_inputs(
+        &mut self,
+        inst: &Instruction,
+        live: u128,
+    ) -> Result<(), CompileError> {
+        use Operand::{InlineInt as k, Vgpr as v};
+        if live & 2 != 0 {
+            self.primitive_bfe(inst, 1, 0, 18, 8)?;
+            self.primitive_shift_or(inst, 1, 1, 2, k(0))?;
+        }
+        if live & 1 != 0 {
+            let second = self.regs.scratch_vgprs(1)?;
+            self.primitive_bfe(inst, second, 0, 9, 8)?;
+            self.primitive_bfe(inst, 0, 0, 0, 8)?;
+            self.primitive_shift_or(inst, 0, second, 16, v(0))?;
+            self.primitive_shift_or(inst, 0, 0, 2, k(0))?;
+        }
+        Ok(())
+    }
+
+    /// EXP_PRIM packs edge flags *after* each vertex. Combine each edge
+    /// with the following index to close three gaps without touching NULL.
+    /// See Mesa ac_get_all_edge_flag_bits and ac_nir_pack_ngg_prim_exp_arg.
+    pub(super) fn geometry_export(
+        &mut self,
+        inst: &Instruction,
+        source: u8,
+    ) -> Result<u8, CompileError> {
+        use Operand::Vgpr as v;
+        let out = self.regs.scratch_vgprs(2)?;
+        let part = out + 1;
+        let base = Fields::Vop2 {
+            vdst: v(out),
+            src0: Operand::constant(0x8000_00ff),
+            vsrc1: v(source),
+            constant: None,
+            ext: crate::ir::VopExt::None,
+        };
+        self.lower_gfx1013(inst, F::Vop2, opcodes::VOP2_AND_B32, base)?;
+        for (offset, width, start) in [(9, 9, 8), (19, 9, 17), (29, 1, 26)] {
+            self.primitive_bfe(inst, part, source, offset, width)?;
+            self.primitive_shift_or(inst, out, part, start, v(out))?;
+        }
+        Ok(out)
+    }
+
+    fn primitive_bfe(
+        &mut self,
+        inst: &Instruction,
+        dst: u8,
+        src: u8,
+        offset: u32,
+        width: u32,
+    ) -> Result<(), CompileError> {
+        let f = Vop3::new(
+            Operand::Vgpr(dst),
+            [Operand::Vgpr(src), Operand::constant(offset), Operand::constant(width)],
+        );
+        self.lower_gfx1013(inst, F::Vop3, opcodes::VOP3_BFE_U32, Fields::Vop3(f))
+    }
+
+    fn primitive_shift_or(
+        &mut self,
+        inst: &Instruction,
+        dst: u8,
+        src: u8,
+        shift: u32,
+        base: Operand,
+    ) -> Result<(), CompileError> {
+        const VOP3_LSHL_OR_B32: u16 = 0x36f;
+        let f = Vop3::new(Operand::Vgpr(dst), [Operand::Vgpr(src), Operand::constant(shift), base]);
+        self.lower_gfx1013(inst, F::Vop3, VOP3_LSHL_OR_B32, Fields::Vop3(f))
+    }
+
     /// The prologue's part: the wave's ring offset from s5 and the lane's vertex index from
     /// s3, both read before guest code can overwrite them, the ring descriptor, and the
     /// deferred export's empty lane mask.
@@ -420,7 +536,10 @@ impl Ctx<'_> {
             offset: 16 * u16::from(e.target - EXP_PARAM_FIRST),
             offen: false,
             idxen: true,
-            glc: false,
+            // SPI consumes these stores outside the shader's vector caches. Like LLPC's
+            // attribute-through-memory exports and Mesa's ACCESS_COHERENT ring stores,
+            // publish at device scope (GLC on gfx11, SCOPE_DEV on gfx12).
+            glc: true,
             dlc: false,
             slc: false,
             tfe: false,

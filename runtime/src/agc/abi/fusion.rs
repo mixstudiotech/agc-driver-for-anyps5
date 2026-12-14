@@ -1,11 +1,12 @@
-//! `sceAgcFuseShaderHalves` and `sceAgcGetFusedShaderSize` (PLAN P3.4 step 2f), as AnyPS5's
+//! `sceAgcFuseShaderHalves` and `sceAgcGetFusedShaderSize`, as AnyPS5's
 //! `Misc/src/ShaderFusion.cpp` does them: hull halves are fused in place; geometry halves become
 //! one program in memory the runtime owns (front code, `s_nop` padding to 256 bytes, back code,
 //! the front's embedded constants), built once per content and shared.
 
 use super::report;
-use super::shader::{error, kind, rebase_program, Shader, ShaderSpecialRegs, ShaderUserData};
+use super::shader::{error, kind, rebase_program, Shader, ShaderSpecialRegs, ShaderTranslation, ShaderUserData};
 use crate::agc::cache::{self, Table};
+use crate::agc::diag::ShaderCapture;
 use crate::agc::ShaderRegister;
 use crate::agc_export;
 use std::sync::{Arc, OnceLock};
@@ -316,11 +317,25 @@ struct Fused {
     key: Vec<u8>,
     _storage: Box<[u8]>,
     header: *const Shader,
+    /// Immutable guest register values for diagnostics after the cached header becomes host state.
+    guest: ShaderTranslation,
+    guest_specials: Box<[u8]>,
 }
 
 // SAFETY: the storage is written once, before the program is shared, and never again.
 unsafe impl Send for Fused {}
 unsafe impl Sync for Fused {}
+
+impl Fused {
+    fn translated(self, target: &dyn crate::agc::target::Target) -> Result<Self, Fail> {
+        // SAFETY: this allocation is private until the complete translated object is cached.
+        let mut translation = unsafe { ShaderTranslation::new(*self.header) }.map_err(|error| error.message)?;
+        translation.translate(target).map_err(|error| error.message)?;
+        // SAFETY: `self` still exclusively owns all of this header's arrays and its storage.
+        unsafe { translation.publish(self.header.cast_mut()) };
+        Ok(self)
+    }
+}
 
 fn build(front: &Shader, back: &Shader, mut layout: GeometryLayout, key: Vec<u8>) -> Result<Fused, Fail> {
     let mut storage = vec![0u8; layout.total_bytes + CODE_ALIGNMENT - 1].into_boxed_slice();
@@ -397,7 +412,9 @@ fn build(front: &Shader, back: &Shader, mut layout: GeometryLayout, key: Vec<u8>
         fused.num_cx_registers = layout.cx.len() as u8;
         let header = at(layout.header_offset) as *mut Shader;
         *header = fused;
-        Ok(Fused { key, _storage: storage, header })
+        let guest = ShaderTranslation::new(fused).map_err(|error| error.message)?;
+        let guest_specials = slice(fused.specials.cast::<u8>(), usize::from(fused.special_sizes_bytes)).into();
+        Ok(Fused { key, _storage: storage, header, guest, guest_specials })
     }
 }
 
@@ -406,7 +423,7 @@ fn programs() -> &'static Table<Fused> {
     PROGRAMS.get_or_init(|| Table::with_capacity(1 << 12))
 }
 
-fn fuse_geometry(result: &mut Shader, front: &Shader, back: &Shader, scratch: *mut ShaderRegister) -> Result<(), Fail> {
+fn fuse_geometry(result: &mut Shader, front: &Shader, back: &Shader, scratch: *mut ShaderRegister, target: &dyn crate::agc::target::Target) -> Result<Option<ShaderCapture>, Fail> {
     if scratch.is_null() {
         return Err("geometry halves need fused shader memory".into());
     }
@@ -420,8 +437,13 @@ fn fuse_geometry(result: &mut Shader, front: &Shader, back: &Shader, scratch: *m
     let program = match programs().get(hash) {
         Some(program) if program.key == key => program,
         // A hash collision builds the program without caching it.
-        Some(_) => Arc::new(build(front, back, layout, key)?),
-        None => programs().insert(hash, Arc::new(build(front, back, layout, key)?)),
+        Some(_) => Arc::new(build(front, back, layout, key)?.translated(target)?),
+        None => {
+            let candidate = Arc::new(build(front, back, layout, key)?.translated(target)?);
+            let stored = programs().insert(hash, candidate.clone());
+            // Another key may have won this hash while our program was being translated.
+            if stored.key == candidate.key { stored } else { candidate }
+        }
     };
     // SAFETY: a built program's header; the program lives for the process.
     let mut fused = unsafe { *program.header };
@@ -429,8 +451,9 @@ fn fuse_geometry(result: &mut Shader, front: &Shader, back: &Shader, scratch: *m
     unsafe { std::ptr::copy_nonoverlapping(fused.sh_registers, scratch, usize::from(fused.num_sh_registers)) };
     fused.sh_registers = scratch;
     *result = fused;
+    let capture = program.guest.capture_fused(&program.guest_specials);
     std::mem::forget(program);
-    Ok(())
+    Ok(capture)
 }
 
 fn fuse_hull(result: &mut Shader, front: &Shader, back: &Shader, scratch: *mut ShaderRegister) -> Result<(), Fail> {
@@ -472,11 +495,19 @@ fn valid_halves(front: &Shader, back: &Shader) -> bool {
 }
 
 agc_export! { fn sceAgcFuseShaderHalves_0200(result: *mut Shader, front: *const Shader, back: *const Shader, scratch: *mut ShaderRegister) -> i32 {
+    // SAFETY: the title supplies created halves, an output header and optional SH scratch.
+    unsafe { fuse_shader_halves(result, front, back, scratch, &*super::agc().target) }
+} }
+
+unsafe fn fuse_shader_halves(result: *mut Shader, front: *const Shader, back: *const Shader, scratch: *mut ShaderRegister, target: &dyn crate::agc::target::Target) -> i32 {
     const F: &str = "sceAgcFuseShaderHalves";
     // SAFETY: the title passes shader objects and the result to fill.
-    let (Some(result), Some(front), Some(back)) = (unsafe { result.as_mut() }, unsafe { front.as_ref() }, unsafe { back.as_ref() }) else {
+    let (Some(front), Some(back)) = (unsafe { front.as_ref() }, unsafe { back.as_ref() }) else {
         return error::INVALID_ARGUMENT;
     };
+    if result.is_null() {
+        return error::INVALID_ARGUMENT;
+    }
     if !valid_halves(front, back) || front.specials.is_null() || back.specials.is_null() {
         return error::INVALID_SHADER_HALVES;
     }
@@ -487,15 +518,52 @@ agc_export! { fn sceAgcFuseShaderHalves_0200(result: *mut Shader, front: *const 
     if (front_stages ^ back_stages) & wave_bit != 0 {
         return error::INVALID_SHADER_HALVES;
     }
-    let fused = if geometry { fuse_geometry(result, front, back, scratch) } else { fuse_hull(result, front, back, scratch) };
-    match fused {
-        Ok(()) => 0,
+    let build = || -> Result<(ShaderTranslation, Option<ShaderCapture>), Fail> {
+        validate_half(front)?;
+        validate_half(back)?;
+        if back.num_sh_registers == 0 {
+            return Err("back half has no shader registers".into());
+        }
+        if geometry && scratch.is_null() {
+            return Err("geometry halves need fused shader memory".into());
+        }
+        // Both fusers work privately: a late validation or translation error must leave the
+        // caller's scratch, output header, and the back half (when scratch is null) untouched.
+        let mut registers = vec![ShaderRegister::default(); usize::from(back.num_sh_registers)];
+        let mut fused = *back;
+        let capture = if geometry {
+            fuse_geometry(&mut fused, front, back, registers.as_mut_ptr(), target)?
+        } else {
+            fuse_hull(&mut fused, front, back, registers.as_mut_ptr())?;
+            ShaderCapture::fused(&fused)
+        };
+        // SAFETY: the fusers produced live resolved arrays; this copies them before the
+        // temporary SH registers go out of scope.
+        let mut translation = unsafe { ShaderTranslation::new(fused) }.map_err(|error| error.message)?;
+        translation.shader.sh_registers = if scratch.is_null() { back.sh_registers } else { scratch };
+        translation.translate(target).map_err(|error| error.message)?;
+        translation.register().map_err(|error| error.message)?;
+        Ok((translation, capture))
+    };
+    let (translation, capture) = match build() {
+        Ok(prepared) => prepared,
         Err(reason) => {
             report(F, &reason);
-            error::INVALID_SHADER_PROGRAM
+            return error::INVALID_SHADER_PROGRAM;
         }
+    };
+    // SAFETY: the title's output and the selected register storage are live and writable.
+    // No validation or translation remains after publishing.
+    unsafe {
+        if geometry {
+            translation.publish_binding(result);
+        } else {
+            translation.publish(result);
+        }
+        ShaderCapture::finish(capture, &*result);
     }
-} }
+    0
+}
 
 /// `SizeAlign`.
 #[repr(C)]
@@ -524,3 +592,7 @@ agc_export! { fn sceAgcGetFusedShaderSize_0080(destination: *mut SizeAlign, fron
 
 /// The libSceAgc functions this module exports, for `agc::exports`.
 pub const FUSION: &[&str] = &["sceAgcFuseShaderHalves_0200", "sceAgcGetFusedShaderSize_0080"];
+
+#[cfg(test)]
+#[path = "../../../tests/unit/agc/abi/fusion.rs"]
+mod tests;

@@ -17,7 +17,7 @@ use crate::{
 };
 use shader::{CompileOptions, Compiler, ShaderArtifact, ShaderInterface, ShaderStage, TargetIsa};
 
-/// COMPUTE_PGM_RSRC1: 20 VGPRs (granules of 4), 88 SGPRs, FLOAT_MODE 0xc0.
+/// COMPUTE_PGM_RSRC1: 20 VGPRs (granules of 4), 88 SGPRs (the kernel uses up to s67), FLOAT_MODE 0xc0.
 pub const PGM_RSRC1: u32 = 0x000c_0000 | (10 << 6) | 4;
 /// COMPUTE_PGM_RSRC2: two user SGPRs (the parameter block address) and the x and y group ids.
 pub const PGM_RSRC2: u32 = (2 << 1) | (1 << 7) | (1 << 8);
@@ -30,6 +30,8 @@ pub const BAR_PIXEL: u32 = 0xff00_0000;
 const MODE_FILL: u32 = 4;
 /// Parameter flag: draw over the destination with the texel's premultiplied alpha.
 const FLAG_BLEND: u32 = 1;
+/// Parameter flag: load the source's texels through the image descriptor in dwords 40-47.
+const FLAG_IMAGE: u32 = 2;
 
 /// Where a conversion writes: `canvas`, whose top-left pixel is at `destination`, rows
 /// `row_pitch` bytes apart.
@@ -139,6 +141,15 @@ impl ConvertParams {
         words[38] = draw.height;
         words[39] = if draw.blend { FLAG_BLEND } else { 0 };
         Ok(Self(words))
+    }
+
+    /// Reads the source through `descriptor`, the host's image descriptor of it with unsigned
+    /// integer channels, instead of at the addresses of its layout: a surface the colour block
+    /// compresses is only readable through its metadata.
+    pub fn through_image(mut self, descriptor: [u32; 8]) -> Self {
+        self.0[39] |= FLAG_IMAGE;
+        self.0[40..48].copy_from_slice(&descriptor);
+        self
     }
 
     /// Dispatch groups: the canvas in 64-pixel row segments.

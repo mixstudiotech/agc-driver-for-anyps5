@@ -104,6 +104,7 @@ fn shader_isa_first_zero_values_flags_and_native_presentation() {
                 .collect(),
             ready: NtHandle::duplicate(presenter.ready_fence_handle() as usize).unwrap(),
             copied: NtHandle::duplicate(presenter.copy_fence_handle() as usize).unwrap(),
+            replaces_lost: false,
         });
         let layout = KernelLayout {
             pitch: width,
@@ -163,7 +164,7 @@ fn shader_isa_first_zero_values_flags_and_native_presentation() {
                         address: overlay.address(),
                         layout,
                         bytes: overlay.size() as u64,
-                        in_guest: false,
+                        in_guest: false, image: None
                     }),
                     &[&overlay],
                 )
@@ -185,7 +186,7 @@ fn shader_isa_first_zero_values_flags_and_native_presentation() {
                         address: main.address(),
                         layout,
                         bytes: main.size() as u64,
-                        in_guest: false,
+                        in_guest: false, image: None
                     }),
                     &[&main],
                 )

@@ -65,13 +65,14 @@ fn mismatches(xml: &[&Isa], rows: &[Opcode]) -> Vec<String> {
 fn the_xml_definitions_agree_with_the_opcode_tables() {
     let pairs: [(&[&Isa], &isa_gen::Isa, &[Opcode]); 2] = [
         (&[&isa::rdna3_5::ISA], &isa_gen::gfx1151::ISA, isa_gen::gfx1151::XML_ONLY),
-        (&[&isa::rdna4::ISA], &isa_gen::gfx1200::ISA, isa_gen::gfx1200::XML_ONLY),
+        (&[&isa::gfx12::ISA], &isa_gen::gfx1200::ISA, isa_gen::gfx1200::XML_ONLY),
     ];
     for (xml, table, xml_only) in pairs {
         let mut wrong = mismatches(xml, table.opcodes);
         wrong.extend(mismatches(xml, xml_only));
         assert!(wrong.is_empty(), "{} vs {}: {} rows differ: {:?}", xml[0].architecture, table.cpu, wrong.len(), &wrong[..wrong.len().min(10)]);
     }
+    assert_eq!(isa_gen::gfx1200::ISA.xml_architecture, "gfx12");
     assert_eq!(isa::rdna3_5::ISA.architecture, "AMD RDNA 3.5");
     let sop1 = isa::rdna3_5::ISA.encoding("ENC_SOP1").unwrap();
     assert_eq!((sop1.bits, sop1.mask), (32, &[0xff80_ff00][..]));

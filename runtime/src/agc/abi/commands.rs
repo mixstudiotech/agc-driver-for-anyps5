@@ -1,8 +1,9 @@
-//! The libSceAgc sync, memory, control, marker and draw-parameter commands (PLAN P3.4 step 2c):
-//! signatures as the SDK's wrappers pass them (D19), validation as the console library's.
+//! The libSceAgc sync, memory, control, marker and draw-parameter commands:
+//! signatures as the SDK's wrappers pass them, validation as the console library's.
 
 use super::{emit, guard, report, size_of};
-use crate::agc::target::{DmaEnd, Kind, Notice, Op, Queue, ReleaseData};
+use crate::agc::cmd::Encoders;
+use crate::agc::target::{DmaEnd, Kind, MarkerKind, Notice, Op, Queue, ReleaseData};
 use crate::agc::{check_address, check_bits, workloads, CommandBuffer};
 use crate::agc_export;
 use crate::{Error, Result};
@@ -48,37 +49,29 @@ unsafe fn marker_span<'a>(text: *const c_char, length: u32, function: &str) -> R
     Ok(unsafe { std::slice::from_raw_parts(text as *const u8, length as usize) })
 }
 
-fn push(buffer: *mut CommandBuffer, queue: Queue, text: Result<&[u8]>, pop: bool, function: &str) -> *mut u32 {
-    let text = match text {
-        Ok(text) => text,
-        Err(error) => {
-            report(function, &error.message);
-            return std::ptr::null_mut();
-        }
-    };
-    let pushed = emit(buffer, queue, &Op::Marker { text: Some(text) }, function);
-    if pop && !pushed.is_null() {
-        emit(buffer, queue, &Op::Marker { text: None }, function);
+fn marker(buffer: *mut CommandBuffer, queue: Queue, text: Result<&[u8]>, color: u32, kind: MarkerKind, function: &str) -> *mut u32 {
+    match text {
+        Ok(text) => emit(buffer, queue, &Op::Marker { text: if kind == MarkerKind::Pop { None } else { Some(text) }, color, kind }, function),
+        Err(error) => { report(function, &error.message); std::ptr::null_mut() }
     }
-    pushed
 }
 
 macro_rules! markers {
     ($queue:expr, $push:ident, $span:ident, $set:ident, $set_span:ident, $pop:ident) => {
-        agc_export! { fn $push(buffer: *mut CommandBuffer, text: *const c_char, _color: u32) -> *mut u32 {
-            push(buffer, $queue, unsafe { marker_text(text, stringify!($push)) }, false, stringify!($push))
+        agc_export! { fn $push(buffer: *mut CommandBuffer, text: *const c_char, color: u32) -> *mut u32 {
+            marker(buffer, $queue, unsafe { marker_text(text, stringify!($push)) }, color, MarkerKind::Push, stringify!($push))
         } }
-        agc_export! { fn $span(buffer: *mut CommandBuffer, text: *const c_char, length: u32, _color: u32) -> *mut u32 {
-            push(buffer, $queue, unsafe { marker_span(text, length, stringify!($span)) }, false, stringify!($span))
+        agc_export! { fn $span(buffer: *mut CommandBuffer, text: *const c_char, length: u32, color: u32) -> *mut u32 {
+            marker(buffer, $queue, unsafe { marker_span(text, length, stringify!($span)) }, color, MarkerKind::Push, stringify!($span))
         } }
-        agc_export! { fn $set(buffer: *mut CommandBuffer, text: *const c_char, _color: u32) -> *mut u32 {
-            push(buffer, $queue, unsafe { marker_text(text, stringify!($set)) }, true, stringify!($set))
+        agc_export! { fn $set(buffer: *mut CommandBuffer, text: *const c_char, color: u32) -> *mut u32 {
+            marker(buffer, $queue, unsafe { marker_text(text, stringify!($set)) }, color, MarkerKind::Set, stringify!($set))
         } }
-        agc_export! { fn $set_span(buffer: *mut CommandBuffer, text: *const c_char, length: u32, _color: u32) -> *mut u32 {
-            push(buffer, $queue, unsafe { marker_span(text, length, stringify!($set_span)) }, true, stringify!($set_span))
+        agc_export! { fn $set_span(buffer: *mut CommandBuffer, text: *const c_char, length: u32, color: u32) -> *mut u32 {
+            marker(buffer, $queue, unsafe { marker_span(text, length, stringify!($set_span)) }, color, MarkerKind::Set, stringify!($set_span))
         } }
         agc_export! { fn $pop(buffer: *mut CommandBuffer) -> *mut u32 {
-            emit(buffer, $queue, &Op::Marker { text: None }, stringify!($pop))
+            marker(buffer, $queue, Ok(&[]), 0, MarkerKind::Pop, stringify!($pop))
         } }
     };
 }
@@ -171,17 +164,20 @@ agc_export! { fn sceAgcAcbRewind(buffer: *mut CommandBuffer, state: u32, _offloa
 agc_export! { fn sceAgcDcbRewind(buffer: *mut CommandBuffer, state: u32) -> *mut u32 {
     emit(buffer, Queue::Graphics, &Op::Notice(Notice::Rewind { valid: state & 1 != 0 }), "sceAgcDcbRewind")
 } }
-agc_export! { fn sceAgcAcbRewindGetSize() -> u32 { size_of(Kind::Rewind, "sceAgcAcbRewindGetSize") } }
-agc_export! { fn sceAgcDcbRewindGetSize() -> u32 { size_of(Kind::Rewind, "sceAgcDcbRewindGetSize") } }
+agc_export! { fn sceAgcAcbRewindGetSize() -> u32 { size_of(Kind::Rewind, Queue::Compute, "sceAgcAcbRewindGetSize") } }
+agc_export! { fn sceAgcDcbRewindGetSize() -> u32 { size_of(Kind::Rewind, Queue::Graphics, "sceAgcDcbRewindGetSize") } }
 
+// ContextStateOp inlines the queue's context-state sequence (PLAN §7.4); its length comes from
+// the same encoder, by operation.
 agc_export! { fn sceAgcDcbContextStateOp_0100(buffer: *mut CommandBuffer, operation: u32) -> *mut u32 {
-    record(buffer, Queue::Graphics, "sceAgcDcbContextStateOp_0100", || {
-        require(operation <= 3, "sceAgcDcbContextStateOp_0100", "invalid context state operation")?;
-        Ok(Op::Notice(Notice::ResetQueue { operation: 0, state: operation }))
-    })
+    emit(buffer, Queue::Graphics, &Op::Notice(Notice::ContextState { operation, dwords: 0 }), "sceAgcDcbContextStateOp_0100")
 } }
 agc_export! { fn sceAgcDcbContextStateOpGetSize(operation: u32) -> u64 {
-    if operation > 3 { 0 } else { size_of(Kind::ResetQueue, "sceAgcDcbContextStateOpGetSize").into() }
+    const F: &str = "sceAgcDcbContextStateOpGetSize";
+    guard(F, 0, || {
+        let op = Op::Notice(Notice::ContextState { operation, dwords: 0 });
+        Ok(u64::from(Encoders::get()?.encoder().size(&op, Queue::Graphics)?) * 4)
+    })
 } }
 agc_export! { fn sceAgcDcbGetLodStats(
     buffer: *mut CommandBuffer, cache_policy: u8, stats: u64, bytes: u32, reset_count: u32, force_reset: u8, report_and_reset: u8, interval: u32
@@ -199,18 +195,18 @@ agc_export! { fn sceAgcDcbGetLodStats(
         Ok(Op::LodStats { address: stats, bytes })
     })
 } }
-agc_export! { fn sceAgcDcbGetLodStatsGetSize() -> u32 { size_of(Kind::LodStats, "sceAgcDcbGetLodStatsGetSize") } }
+agc_export! { fn sceAgcDcbGetLodStatsGetSize() -> u32 { size_of(Kind::LodStats, Queue::Graphics, "sceAgcDcbGetLodStatsGetSize") } }
 
 /// `sceAgcDcbEventWrite` of the occlusion dump the SDK's queries record.
 fn occlusion_dump_bytes(function: &str) -> u32 {
-    size_of(Kind::Event { event: crate::agc::target::EVENT_PIXEL_PIPE_STAT_DUMP }, function)
+    size_of(Kind::Event { event: crate::agc::target::EVENT_PIXEL_PIPE_STAT_DUMP }, Queue::Graphics, function)
 }
 
 agc_export! { fn sceAgcDcbBeginOcclusionQueryGetSize(query_type: i32) -> u32 {
     const F: &str = "sceAgcDcbBeginOcclusionQueryGetSize";
     match query_type {
         // Clearing the results first: `sceAgcDcbWriteData` of 64 dwords.
-        1 => size_of(Kind::WriteData { dwords: 64 }, F) + occlusion_dump_bytes(F),
+        1 => size_of(Kind::WriteData { dwords: 64 }, Queue::Graphics, F) + occlusion_dump_bytes(F),
         0 => occlusion_dump_bytes(F),
         _ => 0,
     }
@@ -218,7 +214,7 @@ agc_export! { fn sceAgcDcbBeginOcclusionQueryGetSize(query_type: i32) -> u32 {
 agc_export! { fn sceAgcDcbEndOcclusionQueryGetSize() -> u32 { occlusion_dump_bytes("sceAgcDcbEndOcclusionQueryGetSize") } }
 
 // Commands the host has no form for yet: their sizes are the console's, and recording one is
-// reported. No code path of TBDR records them (PLAN P3.4 step 2c).
+// reported as unsupported.
 macro_rules! unsupported_commands {
     ($($name:ident: $reason:literal),* $(,)?) => {
         $(agc_export! { fn $name() -> *mut u32 {
@@ -253,7 +249,7 @@ fn acquire(engine: u32, cb_db: u32, gcr: u32, base: u64, size: u64, poll: u32, f
     let aligned = base & !0xff;
     let whole = size == u64::MAX || aligned >> 40 != 0 || size > 1 << 40;
     // Engine 0 is the prefetch parser; compute queues have no other.
-    Ok(Op::Acquire { pfp: engine == 0, cb_db, gcr, ranged: !whole && (aligned != 0 || size < 1 << 40) })
+    Ok(Op::Acquire { pfp: engine == 0, cb_db, gcr, ranged: !whole && (aligned != 0 || size < 1 << 40), base, size, poll })
 }
 
 agc_export! { fn sceAgcDcbAcquireMem(buffer: *mut CommandBuffer, engine: u8, cb_db: u32, gcr: u32, base: u64, size: u64, poll: u32) -> *mut u32 {
@@ -262,8 +258,8 @@ agc_export! { fn sceAgcDcbAcquireMem(buffer: *mut CommandBuffer, engine: u8, cb_
 agc_export! { fn sceAgcAcbAcquireMem(buffer: *mut CommandBuffer, gcr: u32, base: u64, size: u64, poll: u32) -> *mut u32 {
     record(buffer, Queue::Compute, "sceAgcAcbAcquireMem", || acquire(1, 0, gcr, base, size, poll, "sceAgcDcbAcquireMem"))
 } }
-agc_export! { fn sceAgcDcbAcquireMemGetSize() -> u32 { size_of(Kind::Acquire, "sceAgcDcbAcquireMemGetSize") } }
-agc_export! { fn sceAgcAcbAcquireMemGetSize() -> u32 { size_of(Kind::Acquire, "sceAgcAcbAcquireMemGetSize") } }
+agc_export! { fn sceAgcDcbAcquireMemGetSize() -> u32 { size_of(Kind::Acquire, Queue::Graphics, "sceAgcDcbAcquireMemGetSize") } }
+agc_export! { fn sceAgcAcbAcquireMemGetSize() -> u32 { size_of(Kind::Acquire, Queue::Compute, "sceAgcAcbAcquireMemGetSize") } }
 
 agc_export! { fn sceAgcCbReleaseMem(
     buffer: *mut CommandBuffer, action: u8, gcr: u16, dst: u8, cache_policy: u8, address: u64, select: u8, data: u64,
@@ -305,12 +301,12 @@ agc_export! { fn sceAgcCbReleaseMem(
             (3, _) => ReleaseData::Timestamp,
             _ => ReleaseData::Gds { offset: gds_offset, dwords: gds_size },
         };
-        Ok(Op::Release { event: action.into(), gcr, address, data, interrupt: interrupt.into(), context })
+        Ok(Op::Release { event: action.into(), gcr, address, data, interrupt: interrupt.into(), context, destination: dst.into(), cache_policy: cache_policy.into() })
     })
 } }
-agc_export! { fn sceAgcCbQueueEndOfPipeActionGetSize() -> u32 { size_of(Kind::Release, "sceAgcCbQueueEndOfPipeActionGetSize") } }
-agc_export! { fn sceAgcAcbQueueEndOfShaderActionGetSize() -> u32 { size_of(Kind::Release, "sceAgcAcbQueueEndOfShaderActionGetSize") } }
-agc_export! { fn sceAgcDcbQueueEndOfShaderActionGetSize() -> u32 { size_of(Kind::Release, "sceAgcDcbQueueEndOfShaderActionGetSize") } }
+agc_export! { fn sceAgcCbQueueEndOfPipeActionGetSize() -> u32 { size_of(Kind::Release, Queue::Any, "sceAgcCbQueueEndOfPipeActionGetSize") } }
+agc_export! { fn sceAgcAcbQueueEndOfShaderActionGetSize() -> u32 { size_of(Kind::Release, Queue::Compute, "sceAgcAcbQueueEndOfShaderActionGetSize") } }
+agc_export! { fn sceAgcDcbQueueEndOfShaderActionGetSize() -> u32 { size_of(Kind::Release, Queue::Graphics, "sceAgcDcbQueueEndOfShaderActionGetSize") } }
 
 agc_export! { fn sceAgcAcbEventWrite(buffer: *mut CommandBuffer, event: u8, address: u64) -> *mut u32 {
     record(buffer, Queue::Compute, "sceAgcAcbEventWrite", || {
@@ -330,16 +326,16 @@ agc_export! { fn sceAgcDcbEventWrite(buffer: *mut CommandBuffer, event: u8, addr
     })
 } }
 agc_export! { fn sceAgcAcbEventWriteGetSize(event: u8) -> u64 {
-    size_of(Kind::Event { event: event.into() }, "sceAgcAcbEventWriteGetSize").into()
+    size_of(Kind::Event { event: event.into() }, Queue::Compute, "sceAgcAcbEventWriteGetSize").into()
 } }
 agc_export! { fn sceAgcDcbEventWriteGetSize(event: u8) -> u64 {
-    size_of(Kind::Event { event: event.into() }, "sceAgcDcbEventWriteGetSize").into()
+    size_of(Kind::Event { event: event.into() }, Queue::Graphics, "sceAgcDcbEventWriteGetSize").into()
 } }
 
 /// A guest WAIT_REG_MEM (`WriteWait`'s checks). `operation` packs the engine (Dcb) and the
 /// wait operation as the console's wrapper does.
 #[allow(clippy::too_many_arguments)]
-fn wait(compute: bool, size: u8, function: u8, operation: u8, address: u64, reference: u64, mask: u64, poll: u32, name: &str) -> Result<Op<'static>> {
+fn wait(compute: bool, size: u8, function: u8, operation: u8, cache_policy: u8, address: u64, reference: u64, mask: u64, poll: u32, name: &str) -> Result<Op<'static>> {
     check_bits(size.into(), 1, name)?;
     require(function <= 6, name, "invalid compare function")?;
     check_bits(operation.into(), if size == 0 { 0xf } else { 7 }, name)?;
@@ -352,20 +348,20 @@ fn wait(compute: bool, size: u8, function: u8, operation: u8, address: u64, refe
     require(wait_operation == 0, name, "only memory waits have a host form")?;
     let bits64 = size == 1;
     let (reference, mask) = if bits64 { (reference, mask) } else { (reference & 0xffff_ffff, mask & 0xffff_ffff) };
-    Ok(Op::Wait { bits64, function: function.into(), pfp: !compute && engine == 1, address, reference, mask, poll: poll >> 4 })
+    Ok(Op::Wait { bits64, function: function.into(), pfp: !compute && engine == 1, address, reference, mask, poll: poll >> 4, abi_control: u32::from(cache_policy) << 25 })
 }
 
-agc_export! { fn sceAgcAcbWaitRegMem(buffer: *mut CommandBuffer, size: u8, function: u8, _cache_policy: u8, address: u64, reference: u64, mask: u64, poll: u32) -> *mut u32 {
-    record(buffer, Queue::Compute, "sceAgcAcbWaitRegMem", || wait(true, size, function, 0, address, reference, mask, poll, "sceAgcAcbWaitRegMem"))
+agc_export! { fn sceAgcAcbWaitRegMem(buffer: *mut CommandBuffer, size: u8, function: u8, cache_policy: u8, address: u64, reference: u64, mask: u64, poll: u32) -> *mut u32 {
+    record(buffer, Queue::Compute, "sceAgcAcbWaitRegMem", || wait(true, size, function, 0, cache_policy, address, reference, mask, poll, "sceAgcAcbWaitRegMem"))
 } }
-agc_export! { fn sceAgcDcbWaitRegMem(buffer: *mut CommandBuffer, size: u8, function: u8, operation: u8, _cache_policy: u8, address: u64, reference: u64, mask: u64, poll: u32) -> *mut u32 {
-    record(buffer, Queue::Graphics, "sceAgcDcbWaitRegMem", || wait(false, size, function, operation, address, reference, mask, poll, "sceAgcDcbWaitRegMem"))
+agc_export! { fn sceAgcDcbWaitRegMem(buffer: *mut CommandBuffer, size: u8, function: u8, operation: u8, cache_policy: u8, address: u64, reference: u64, mask: u64, poll: u32) -> *mut u32 {
+    record(buffer, Queue::Graphics, "sceAgcDcbWaitRegMem", || wait(false, size, function, operation, cache_policy, address, reference, mask, poll, "sceAgcDcbWaitRegMem"))
 } }
 agc_export! { fn sceAgcAcbWaitOnAddressGetSize(size: u32) -> u64 {
-    if size > 1 { 0 } else { size_of(Kind::Wait { bits64: size == 1 }, "sceAgcAcbWaitOnAddressGetSize").into() }
+    if size > 1 { 0 } else { size_of(Kind::Wait { bits64: size == 1 }, Queue::Compute, "sceAgcAcbWaitOnAddressGetSize").into() }
 } }
 agc_export! { fn sceAgcDcbWaitOnAddressGetSize(size: u32) -> u32 {
-    if size > 1 { 0 } else { size_of(Kind::Wait { bits64: size == 1 }, "sceAgcDcbWaitOnAddressGetSize") }
+    if size > 1 { 0 } else { size_of(Kind::Wait { bits64: size == 1 }, Queue::Graphics, "sceAgcDcbWaitOnAddressGetSize") }
 } }
 
 agc_export! { fn sceAgcCbCondWrite(buffer: *mut CommandBuffer, function: u32, space: u32, address: u64, value: u32, poll: u64, reference: u32, mask: u32) -> *mut u32 {
@@ -379,14 +375,14 @@ agc_export! { fn sceAgcCbCondWrite(buffer: *mut CommandBuffer, function: u32, sp
         Ok(Op::CondWrite { function, poll, reference, mask, address, value })
     })
 } }
-agc_export! { fn sceAgcCbCondWriteGetSize() -> u32 { size_of(Kind::CondWrite, "sceAgcCbCondWriteGetSize") } }
+agc_export! { fn sceAgcCbCondWriteGetSize() -> u32 { size_of(Kind::CondWrite, Queue::Any, "sceAgcCbCondWriteGetSize") } }
 
-fn semaphore(address: u64, _mailbox: u8, signal_type: u8, operation: u8, name: &str) -> Result<Op<'static>> {
+fn semaphore(address: u64, mailbox: u8, signal_type: u8, operation: u8, name: &str) -> Result<Op<'static>> {
     check_bits(signal_type.into(), 1, name)?;
     require(operation == 6 || operation == 7, name, "invalid semaphore operation")?;
     check_address(address, 8, name)?;
     // Operation 6 signals (signal type 1 writes 1, 0 increments), 7 waits.
-    Ok(Op::Semaphore { address, signal: operation == 6, set_one: signal_type == 1 })
+    Ok(Op::Semaphore { address, signal: operation == 6, set_one: signal_type == 1, abi_control: u32::from(mailbox & 1) << 16 })
 }
 
 agc_export! { fn sceAgcAcbMemSemaphore(buffer: *mut CommandBuffer, address: u64, mailbox: u8, signal_type: u8, operation: u8) -> *mut u32 {
@@ -399,9 +395,9 @@ agc_export! { fn sceAgcDcbMemSemaphore(buffer: *mut CommandBuffer, address: u64,
 agc_export! { fn sceAgcDcbStallCommandBufferParser(buffer: *mut CommandBuffer) -> *mut u32 {
     emit(buffer, Queue::Graphics, &Op::SyncParser, "sceAgcDcbStallCommandBufferParser")
 } }
-agc_export! { fn sceAgcDcbStallCommandBufferParserGetSize() -> u32 { size_of(Kind::SyncParser, "sceAgcDcbStallCommandBufferParserGetSize") } }
+agc_export! { fn sceAgcDcbStallCommandBufferParserGetSize() -> u32 { size_of(Kind::SyncParser, Queue::Graphics, "sceAgcDcbStallCommandBufferParserGetSize") } }
 
-// PRIME_UTCL2 (`(buf, permission, mode, address, pages)`, D19): a TLB prefetch the host does
+// PRIME_UTCL2 (`(buf, permission, mode, address, pages)`): a TLB prefetch the host does
 // not need, recorded as a NOP of the same size.
 agc_export! { fn sceAgcAcbPrimeUtcl2(buffer: *mut CommandBuffer, _permission: u32, _mode: u32, _address: u64, _pages: u32) -> *mut u32 {
     emit(buffer, Queue::Compute, &Op::Nop { dwords: 5, payload: None }, "sceAgcAcbPrimeUtcl2")
@@ -409,8 +405,8 @@ agc_export! { fn sceAgcAcbPrimeUtcl2(buffer: *mut CommandBuffer, _permission: u3
 agc_export! { fn sceAgcDcbPrimeUtcl2(buffer: *mut CommandBuffer, _permission: u32, _mode: u32, _address: u64, _pages: u32) -> *mut u32 {
     emit(buffer, Queue::Graphics, &Op::Nop { dwords: 5, payload: None }, "sceAgcDcbPrimeUtcl2")
 } }
-agc_export! { fn sceAgcAcbPrimeUtcl2GetSize() -> u32 { size_of(Kind::Nop { dwords: 5 }, "sceAgcAcbPrimeUtcl2GetSize") } }
-agc_export! { fn sceAgcDcbPrimeUtcl2GetSize() -> u32 { size_of(Kind::Nop { dwords: 5 }, "sceAgcDcbPrimeUtcl2GetSize") } }
+agc_export! { fn sceAgcAcbPrimeUtcl2GetSize() -> u32 { size_of(Kind::Nop { dwords: 5 }, Queue::Compute, "sceAgcAcbPrimeUtcl2GetSize") } }
+agc_export! { fn sceAgcDcbPrimeUtcl2GetSize() -> u32 { size_of(Kind::Nop { dwords: 5 }, Queue::Graphics, "sceAgcDcbPrimeUtcl2GetSize") } }
 
 // Memory.
 
@@ -430,7 +426,7 @@ unsafe fn write_data(compute: bool, dst: u8, cache_policy: u8, address: u64, dat
     // SAFETY: the title passes `count` dwords; the op outlives only this call.
     let values: &'static [u32] = unsafe { std::slice::from_raw_parts(data, count as usize) };
     // The console's bit 16 is ADDR_INCR: 1 keeps writing the same address.
-    Ok(Op::WriteData { dst: select, pfp, address, values, increment: increment == 0, confirm: confirm != 0 })
+    Ok(Op::WriteData { dst: select, pfp, address, values, increment: increment == 0, confirm: confirm != 0, abi_control: u32::from(cache_policy) << 25 })
 }
 
 agc_export! { fn sceAgcAcbWriteData(buffer: *mut CommandBuffer, dst: u8, cache_policy: u8, address: u64, data: *const u32, count: u32, increment: u8, confirm: u8) -> *mut u32 {
@@ -440,7 +436,7 @@ agc_export! { fn sceAgcDcbWriteData(buffer: *mut CommandBuffer, dst: u8, cache_p
     record(buffer, Queue::Graphics, "sceAgcDcbWriteData", || unsafe { write_data(false, dst, cache_policy, address, data, count, increment, confirm, "sceAgcDcbWriteData") })
 } }
 agc_export! { fn sceAgcDcbWriteDataGetSize(count: u32) -> u32 {
-    size_of(Kind::WriteData { dwords: count }, "sceAgcDcbWriteDataGetSize")
+    size_of(Kind::WriteData { dwords: count }, Queue::Graphics, "sceAgcDcbWriteDataGetSize")
 } }
 
 /// A guest COPY_DATA (`WriteCopyData`'s checks): on graphics bit 0 of `src` is the engine and
@@ -457,7 +453,7 @@ fn copy_data(compute: bool, dst: u8, dst_policy: u8, destination: u64, src: u8, 
         (u32::from((src >> 1) & 0xf), u32::from((dst >> 1) & 0xf), src & 1 != 0)
     };
     require(src_select != 5 || item != 0 || source >> 32 == 0, name, "immediate exceeds the 32-bit item size")?;
-    Ok(Op::CopyData { src: src_select, dst: dst_select, pfp, source, destination, item64: item != 0, confirm: confirm != 0 })
+    Ok(Op::CopyData { src: src_select, dst: dst_select, pfp, source, destination, item64: item != 0, confirm: confirm != 0, abi_control: u32::from(src_policy) << 13 | u32::from(dst_policy) << 25 })
 }
 
 agc_export! { fn sceAgcAcbCopyData(buffer: *mut CommandBuffer, dst: u8, dst_policy: u8, destination: u64, src: u8, src_policy: u8, source: u64, item: u8, confirm: u8) -> *mut u32 {
@@ -466,8 +462,8 @@ agc_export! { fn sceAgcAcbCopyData(buffer: *mut CommandBuffer, dst: u8, dst_poli
 agc_export! { fn sceAgcDcbCopyData(buffer: *mut CommandBuffer, dst: u8, dst_policy: u8, destination: u64, src: u8, src_policy: u8, source: u64, item: u8, confirm: u8) -> *mut u32 {
     record(buffer, Queue::Graphics, "sceAgcDcbCopyData", || copy_data(false, dst, dst_policy, destination, src, src_policy, source, item, confirm, "sceAgcDcbCopyData"))
 } }
-agc_export! { fn sceAgcAcbCopyDataGetSize() -> u64 { size_of(Kind::CopyData, "sceAgcAcbCopyDataGetSize").into() } }
-agc_export! { fn sceAgcDcbCopyDataGetSize() -> u64 { size_of(Kind::CopyData, "sceAgcDcbCopyDataGetSize").into() } }
+agc_export! { fn sceAgcAcbCopyDataGetSize() -> u64 { size_of(Kind::CopyData, Queue::Compute, "sceAgcAcbCopyDataGetSize").into() } }
+agc_export! { fn sceAgcDcbCopyDataGetSize() -> u64 { size_of(Kind::CopyData, Queue::Graphics, "sceAgcDcbCopyDataGetSize").into() } }
 
 /// A guest DMA end (`WriteDma`'s selects): 0 memory, 1 GDS, 2 data (source) or nowhere
 /// (destination), 3 memory through L2; 0x14, 0x24, 0x25 and 0x64 name the console's own
@@ -501,8 +497,7 @@ fn dma_data(engine: u8, dst: u8, dst_policy: u8, destination: u64, src: u8, src_
         destination: dma_end(dst, destination, false, name)?,
         bytes,
         wait_previous: wait != 0,
-        confirm: confirm != 0,
-    })
+        confirm: confirm != 0, abi_control: u32::from(src & 3) << 29 | u32::from(dst & 3) << 20 | u32::from(src_policy) << 13 | u32::from(dst_policy) << 25 | u32::from(block) << 31 })
 }
 
 agc_export! { fn sceAgcAcbDmaData(buffer: *mut CommandBuffer, dst: u8, dst_policy: u8, destination: u64, src: u8, src_policy: u8, source: u64, bytes: u32, wait: u8, confirm: u8) -> *mut u32 {
@@ -511,8 +506,8 @@ agc_export! { fn sceAgcAcbDmaData(buffer: *mut CommandBuffer, dst: u8, dst_polic
 agc_export! { fn sceAgcDcbDmaData(buffer: *mut CommandBuffer, engine: u8, dst: u8, dst_policy: u8, destination: u64, src: u8, src_policy: u8, source: u64, bytes: u32, wait: u8, confirm: u8, block: u8) -> *mut u32 {
     record(buffer, Queue::Graphics, "sceAgcDcbDmaData", || dma_data(engine, dst, dst_policy, destination, src, src_policy, source, bytes, wait, confirm, block, "sceAgcDcbDmaData"))
 } }
-agc_export! { fn sceAgcAcbDmaDataGetSize() -> u32 { size_of(Kind::DmaData, "sceAgcAcbDmaDataGetSize") } }
-agc_export! { fn sceAgcDcbDmaDataGetSize() -> u32 { size_of(Kind::DmaData, "sceAgcDcbDmaDataGetSize") } }
+agc_export! { fn sceAgcAcbDmaDataGetSize() -> u32 { size_of(Kind::DmaData, Queue::Compute, "sceAgcAcbDmaDataGetSize") } }
+agc_export! { fn sceAgcDcbDmaDataGetSize() -> u32 { size_of(Kind::DmaData, Queue::Graphics, "sceAgcDcbDmaDataGetSize") } }
 
 /// A guest ATOMIC_MEM (`WriteAtomicMem`'s checks).
 fn atomic_mem(op: u8, command: u8, cache_policy: u8, address: u64, source: u64, compare: u64, interval: u32, name: &str) -> Result<Op<'static>> {
@@ -521,19 +516,19 @@ fn atomic_mem(op: u8, command: u8, cache_policy: u8, address: u64, source: u64, 
     check_bits(cache_policy.into(), 3, name)?;
     check_bits(interval.into(), 0x1fff, name)?;
     check_address(address, if op & 0x60 == 0x60 { 8 } else { 4 }, name)?;
-    Ok(Op::AtomicMem { op: op.into(), command: command.into(), address, source, compare, interval })
+    Ok(Op::AtomicMem { op: op.into(), command: command.into(), address, source, compare, interval, abi_control: u32::from(cache_policy) << 25 })
 }
 
-// `AsyncCommandBuffer::atomicMem` passes the address before the cache policy (D19).
+// `AsyncCommandBuffer::atomicMem` passes the address before the cache policy.
 agc_export! { fn sceAgcAcbAtomicMem(buffer: *mut CommandBuffer, op: u8, command: u8, address: u64, cache_policy: u8, source: u64, compare: u64, interval: u32) -> *mut u32 {
     record(buffer, Queue::Compute, "sceAgcAcbAtomicMem", || atomic_mem(op, command, cache_policy, address, source, compare, interval, "sceAgcAcbAtomicMem"))
 } }
-// `DrawCommandBuffer::atomicMem` passes the CP engine first (D19).
+// `DrawCommandBuffer::atomicMem` passes the CP engine first.
 agc_export! { fn sceAgcDcbAtomicMem(buffer: *mut CommandBuffer, _engine: u8, op: u8, command: u8, cache_policy: u8, address: u64, source: u64, compare: u64, interval: u32) -> *mut u32 {
     record(buffer, Queue::Graphics, "sceAgcDcbAtomicMem", || atomic_mem(op, command, cache_policy, address, source, compare, interval, "sceAgcDcbAtomicMem"))
 } }
-agc_export! { fn sceAgcAcbAtomicMemGetSize() -> u32 { size_of(Kind::AtomicMem, "sceAgcAcbAtomicMemGetSize") } }
-agc_export! { fn sceAgcDcbAtomicMemGetSize() -> u32 { size_of(Kind::AtomicMem, "sceAgcDcbAtomicMemGetSize") } }
+agc_export! { fn sceAgcAcbAtomicMemGetSize() -> u32 { size_of(Kind::AtomicMem, Queue::Compute, "sceAgcAcbAtomicMemGetSize") } }
+agc_export! { fn sceAgcDcbAtomicMemGetSize() -> u32 { size_of(Kind::AtomicMem, Queue::Graphics, "sceAgcDcbAtomicMemGetSize") } }
 
 // Control flow.
 
@@ -542,7 +537,7 @@ fn jump(chain: u8, cache_policy: u8, target: u64, dwords: u32, name: &str) -> Re
     check_bits(cache_policy.into(), 3, name)?;
     check_bits(dwords.into(), 0xf_ffff, name)?;
     require(target & 3 == 0, name, "misaligned jump target")?;
-    Ok(Op::Jump { target, dwords, chain: chain == 1 })
+    Ok(Op::Jump { target, dwords, chain: chain == 1, abi_control: u32::from(cache_policy) << 28 })
 }
 
 agc_export! { fn sceAgcAcbJump(buffer: *mut CommandBuffer, cache_policy: u8, target: u64, dwords: u32) -> *mut u32 {
@@ -551,8 +546,8 @@ agc_export! { fn sceAgcAcbJump(buffer: *mut CommandBuffer, cache_policy: u8, tar
 agc_export! { fn sceAgcDcbJump(buffer: *mut CommandBuffer, mode: u8, cache_policy: u8, target: u64, dwords: u32) -> *mut u32 {
     record(buffer, Queue::Graphics, "sceAgcDcbJump", || jump(mode, cache_policy, target, dwords, "sceAgcDcbJump"))
 } }
-agc_export! { fn sceAgcAcbJumpGetSize() -> u32 { size_of(Kind::Jump, "sceAgcAcbJumpGetSize") } }
-agc_export! { fn sceAgcDcbJumpGetSize() -> u32 { size_of(Kind::Jump, "sceAgcDcbJumpGetSize") } }
+agc_export! { fn sceAgcAcbJumpGetSize() -> u32 { size_of(Kind::Jump, Queue::Compute, "sceAgcAcbJumpGetSize") } }
+agc_export! { fn sceAgcDcbJumpGetSize() -> u32 { size_of(Kind::Jump, Queue::Graphics, "sceAgcDcbJumpGetSize") } }
 
 fn cond_exec(address: u64, dwords: u32, name: &str) -> Result<Op<'static>> {
     check_address(address, 4, name)?;
@@ -566,8 +561,8 @@ agc_export! { fn sceAgcAcbCondExec(buffer: *mut CommandBuffer, address: u64, dwo
 agc_export! { fn sceAgcDcbCondExec(buffer: *mut CommandBuffer, address: u64, dwords: u32) -> *mut u32 {
     record(buffer, Queue::Graphics, "sceAgcDcbCondExec", || cond_exec(address, dwords, "sceAgcDcbCondExec"))
 } }
-agc_export! { fn sceAgcAcbCondExecGetSize() -> u32 { size_of(Kind::CondExec, "sceAgcAcbCondExecGetSize") } }
-agc_export! { fn sceAgcDcbCondExecGetSize() -> u32 { size_of(Kind::CondExec, "sceAgcDcbCondExecGetSize") } }
+agc_export! { fn sceAgcAcbCondExecGetSize() -> u32 { size_of(Kind::CondExec, Queue::Compute, "sceAgcAcbCondExecGetSize") } }
+agc_export! { fn sceAgcDcbCondExecGetSize() -> u32 { size_of(Kind::CondExec, Queue::Graphics, "sceAgcDcbCondExecGetSize") } }
 
 agc_export! { fn sceAgcCbNop(buffer: *mut CommandBuffer, dwords: u32) -> *mut u32 {
     record(buffer, Queue::Any, "sceAgcCbNop", || {
@@ -575,7 +570,7 @@ agc_export! { fn sceAgcCbNop(buffer: *mut CommandBuffer, dwords: u32) -> *mut u3
         Ok(Op::Nop { dwords, payload: None })
     })
 } }
-agc_export! { fn sceAgcCbNopGetSize(dwords: u32) -> u32 { size_of(Kind::Nop { dwords }, "sceAgcCbNopGetSize") } }
+agc_export! { fn sceAgcCbNopGetSize(dwords: u32) -> u32 { size_of(Kind::Nop { dwords }, Queue::Any, "sceAgcCbNopGetSize") } }
 
 // Index, instance and indirect-argument state.
 
@@ -587,11 +582,11 @@ agc_export! { fn sceAgcDcbSetIndexBuffer(buffer: *mut CommandBuffer, address: u6
         Ok(Op::IndexBase(address))
     })
 } }
-agc_export! { fn sceAgcDcbSetIndexBufferGetSize() -> u32 { size_of(Kind::IndexBase, "sceAgcDcbSetIndexBufferGetSize") } }
+agc_export! { fn sceAgcDcbSetIndexBufferGetSize() -> u32 { size_of(Kind::IndexBase, Queue::Graphics, "sceAgcDcbSetIndexBufferGetSize") } }
 agc_export! { fn sceAgcDcbSetIndexCount(buffer: *mut CommandBuffer, count: u32) -> *mut u32 {
     emit(buffer, Queue::Graphics, &Op::IndexCount(count), "sceAgcDcbSetIndexCount")
 } }
-agc_export! { fn sceAgcDcbSetIndexCountGetSize() -> u32 { size_of(Kind::IndexCount, "sceAgcDcbSetIndexCountGetSize") } }
+agc_export! { fn sceAgcDcbSetIndexCountGetSize() -> u32 { size_of(Kind::IndexCount, Queue::Graphics, "sceAgcDcbSetIndexCountGetSize") } }
 
 fn index_size(size: u8, cache_policy: u8, object_id: u8) -> Result<Op<'static>> {
     check_bits(object_id.into(), 1, "sceAgcDcbSetIndexSize_0600")?;
@@ -606,11 +601,11 @@ agc_export! { fn sceAgcDcbSetIndexSize(buffer: *mut CommandBuffer, size: u8, cac
 agc_export! { fn sceAgcDcbSetIndexSize_0600(buffer: *mut CommandBuffer, size: u8, cache_policy: u8, object_id: u8) -> *mut u32 {
     record(buffer, Queue::Graphics, "sceAgcDcbSetIndexSize_0600", || index_size(size, cache_policy, object_id))
 } }
-agc_export! { fn sceAgcDcbSetIndexSizeGetSize() -> u32 { size_of(Kind::IndexType, "sceAgcDcbSetIndexSizeGetSize") } }
+agc_export! { fn sceAgcDcbSetIndexSizeGetSize() -> u32 { size_of(Kind::IndexType, Queue::Graphics, "sceAgcDcbSetIndexSizeGetSize") } }
 agc_export! { fn sceAgcDcbSetNumInstances(buffer: *mut CommandBuffer, count: u32) -> *mut u32 {
     emit(buffer, Queue::Graphics, &Op::Instances(count), "sceAgcDcbSetNumInstances")
 } }
-agc_export! { fn sceAgcDcbSetNumInstancesGetSize() -> u32 { size_of(Kind::Instances, "sceAgcDcbSetNumInstancesGetSize") } }
+agc_export! { fn sceAgcDcbSetNumInstancesGetSize() -> u32 { size_of(Kind::Instances, Queue::Graphics, "sceAgcDcbSetNumInstancesGetSize") } }
 agc_export! { fn sceAgcDcbSetBaseIndirectArgs(buffer: *mut CommandBuffer, shader_type: u32, address: u64) -> *mut u32 {
     const F: &str = "sceAgcDcbSetBaseIndirectArgs";
     record(buffer, Queue::Graphics, F, || {
@@ -622,8 +617,8 @@ agc_export! { fn sceAgcDcbSetBaseIndirectArgs(buffer: *mut CommandBuffer, shader
         Ok(Op::IndirectBase { dispatch: shader_type == 1, address })
     })
 } }
-agc_export! { fn sceAgcDcbSetBaseDispatchIndirectArgsGetSize() -> u32 { size_of(Kind::IndirectBase, "sceAgcDcbSetBaseDispatchIndirectArgsGetSize") } }
-agc_export! { fn sceAgcDcbSetBaseDrawIndirectArgsGetSize() -> u32 { size_of(Kind::IndirectBase, "sceAgcDcbSetBaseDrawIndirectArgsGetSize") } }
+agc_export! { fn sceAgcDcbSetBaseDispatchIndirectArgsGetSize() -> u32 { size_of(Kind::IndirectBase, Queue::Graphics, "sceAgcDcbSetBaseDispatchIndirectArgsGetSize") } }
+agc_export! { fn sceAgcDcbSetBaseDrawIndirectArgsGetSize() -> u32 { size_of(Kind::IndirectBase, Queue::Graphics, "sceAgcDcbSetBaseDrawIndirectArgsGetSize") } }
 
 // Predication (the SDK wrappers: z-pass `(c, 1, w, r)`, bool `(c, 3, 1, a)`, disable
 // `(1, 0, 1, null)`; the count is never set and not used).
@@ -639,9 +634,9 @@ agc_export! { fn sceAgcDcbSetPredication(buffer: *mut CommandBuffer, condition: 
         Ok(Op::Predication { operation: operation.into(), condition: condition == 1, wait: wait == 1, address })
     })
 } }
-agc_export! { fn sceAgcDcbSetZPassPredicationEnableGetSize() -> u32 { size_of(Kind::Predication, "sceAgcDcbSetZPassPredicationEnableGetSize") } }
-agc_export! { fn sceAgcDcbSetPredicationDisableGetSize() -> u32 { size_of(Kind::Predication, "sceAgcDcbSetPredicationDisableGetSize") } }
-agc_export! { fn sceAgcDcbSetBoolPredicationEnableGetSize() -> u32 { size_of(Kind::Predication, "sceAgcDcbSetBoolPredicationEnableGetSize") } }
+agc_export! { fn sceAgcDcbSetZPassPredicationEnableGetSize() -> u32 { size_of(Kind::Predication, Queue::Graphics, "sceAgcDcbSetZPassPredicationEnableGetSize") } }
+agc_export! { fn sceAgcDcbSetPredicationDisableGetSize() -> u32 { size_of(Kind::Predication, Queue::Graphics, "sceAgcDcbSetPredicationDisableGetSize") } }
+agc_export! { fn sceAgcDcbSetBoolPredicationEnableGetSize() -> u32 { size_of(Kind::Predication, Queue::Graphics, "sceAgcDcbSetBoolPredicationEnableGetSize") } }
 
 /// The libSceAgc functions this module exports, for `agc::exports`.
 pub const COMMANDS: &[&str] = &[

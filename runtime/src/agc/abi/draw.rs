@@ -1,6 +1,7 @@
-//! The libSceAgc draws and dispatches (PLAN P3.4 step 2e): validation as the console library's,
-//! the guest state as the recording has it (D12). The SDK's wrappers call the draws only for
-//! modifiers with bits 29 to 31 set and the dispatches only with modifier bit 0.
+//! The libSceAgc draws and dispatches validate like the console library. The target writes
+//! the draw packet alone; the state is already on the GPU. The SDK's wrappers call the draws
+//! only for modifiers with bits 29 to 31 set and the dispatches only
+//! with modifier bit 0.
 
 use super::{emit, guard, size_of};
 use crate::agc::target::{Draw, DrawKind, DrawModifier, Kind, Op, Queue};
@@ -85,13 +86,13 @@ agc_export! { fn sceAgcDcbDrawIndexMultiInstanced(_buffer: *mut CommandBuffer, _
     std::ptr::null_mut()
 } }
 
-agc_export! { fn sceAgcDcbDrawIndexGetSize() -> u32 { size_of(Kind::Draw(DrawKind::Indexed), "sceAgcDcbDrawIndexGetSize") } }
-agc_export! { fn sceAgcDcbDrawIndexAutoGetSize() -> u32 { size_of(Kind::Draw(DrawKind::Auto), "sceAgcDcbDrawIndexAutoGetSize") } }
-agc_export! { fn sceAgcDcbDrawIndexOffsetGetSize() -> u32 { size_of(Kind::Draw(DrawKind::IndexedOffset), "sceAgcDcbDrawIndexOffsetGetSize") } }
-agc_export! { fn sceAgcDcbDrawIndexIndirectGetSize() -> u32 { size_of(Kind::Draw(DrawKind::Indirect), "sceAgcDcbDrawIndexIndirectGetSize") } }
-agc_export! { fn sceAgcDcbDrawIndirectGetSize() -> u32 { size_of(Kind::Draw(DrawKind::Indirect), "sceAgcDcbDrawIndirectGetSize") } }
-agc_export! { fn sceAgcDcbDrawIndexIndirectMultiGetSize() -> u32 { size_of(Kind::Draw(DrawKind::IndirectMulti), "sceAgcDcbDrawIndexIndirectMultiGetSize") } }
-agc_export! { fn sceAgcDcbDrawIndirectMultiGetSize() -> u32 { size_of(Kind::Draw(DrawKind::IndirectMulti), "sceAgcDcbDrawIndirectMultiGetSize") } }
+agc_export! { fn sceAgcDcbDrawIndexGetSize() -> u32 { size_of(Kind::Draw(DrawKind::Indexed), Queue::Graphics, "sceAgcDcbDrawIndexGetSize") } }
+agc_export! { fn sceAgcDcbDrawIndexAutoGetSize() -> u32 { size_of(Kind::Draw(DrawKind::Auto), Queue::Graphics, "sceAgcDcbDrawIndexAutoGetSize") } }
+agc_export! { fn sceAgcDcbDrawIndexOffsetGetSize() -> u32 { size_of(Kind::Draw(DrawKind::IndexedOffset), Queue::Graphics, "sceAgcDcbDrawIndexOffsetGetSize") } }
+agc_export! { fn sceAgcDcbDrawIndexIndirectGetSize() -> u32 { size_of(Kind::Draw(DrawKind::Indirect), Queue::Graphics, "sceAgcDcbDrawIndexIndirectGetSize") } }
+agc_export! { fn sceAgcDcbDrawIndirectGetSize() -> u32 { size_of(Kind::Draw(DrawKind::Indirect), Queue::Graphics, "sceAgcDcbDrawIndirectGetSize") } }
+agc_export! { fn sceAgcDcbDrawIndexIndirectMultiGetSize() -> u32 { size_of(Kind::Draw(DrawKind::IndirectMulti), Queue::Graphics, "sceAgcDcbDrawIndexIndirectMultiGetSize") } }
+agc_export! { fn sceAgcDcbDrawIndirectMultiGetSize() -> u32 { size_of(Kind::Draw(DrawKind::IndirectMulti), Queue::Graphics, "sceAgcDcbDrawIndirectMultiGetSize") } }
 agc_export! { fn sceAgcDcbDrawIndexMultiInstancedGetSize() -> u32 { 0 } }
 
 /// The guest DISPATCH_INITIATOR bits a dispatch may carry (COMPUTE_SHADER_EN, ORDERED_APPEND,
@@ -123,9 +124,9 @@ agc_export! { fn sceAgcDcbDispatchIndirect(buffer: *mut CommandBuffer, offset: u
         None => std::ptr::null_mut(),
     }
 } }
-agc_export! { fn sceAgcCbDispatchGetSize() -> u32 { size_of(Kind::Dispatch, "sceAgcCbDispatchGetSize") } }
-agc_export! { fn sceAgcAcbDispatchIndirectGetSize() -> u32 { size_of(Kind::DispatchIndirect, "sceAgcAcbDispatchIndirectGetSize") } }
-agc_export! { fn sceAgcDcbDispatchIndirectGetSize() -> u32 { size_of(Kind::DispatchIndirect, "sceAgcDcbDispatchIndirectGetSize") } }
+agc_export! { fn sceAgcCbDispatchGetSize() -> u32 { size_of(Kind::Dispatch, Queue::Any, "sceAgcCbDispatchGetSize") } }
+agc_export! { fn sceAgcAcbDispatchIndirectGetSize() -> u32 { size_of(Kind::DispatchIndirect { compute: true }, Queue::Compute, "sceAgcAcbDispatchIndirectGetSize") } }
+agc_export! { fn sceAgcDcbDispatchIndirectGetSize() -> u32 { size_of(Kind::DispatchIndirect { compute: false }, Queue::Graphics, "sceAgcDcbDispatchIndirectGetSize") } }
 
 /// The libSceAgc functions this module exports, for `agc::exports`.
 pub const DRAWS: &[&str] = &[

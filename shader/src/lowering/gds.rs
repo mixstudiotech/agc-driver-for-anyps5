@@ -30,6 +30,7 @@ const SOP2_LSHR_B32: u16 = 0x20;
 const SOPC_CMP_LG_U32: u16 = 0x07;
 const SOPP_WAITCNT: u16 = 0x0c;
 const VOP1_READFIRSTLANE_B32: u16 = 0x02;
+const VOP2_LSHRREV_B32: u16 = 0x16;
 const VOP2_AND_B32: u16 = 0x1b;
 const VOP2_ADD_NC_U32: u16 = 0x25;
 
@@ -287,12 +288,18 @@ impl Emit<'_, '_> {
         self.op(F::Vop2, opcode, fields)
     }
 
-    /// `v` = the GDS byte address of `d` plus `offset`, wrapped to the GDS size.
+    /// `v` = the GDS byte address of `d` plus `offset`, wrapped to the GDS size: from the base of
+    /// the program's range, M0[31:16], as the hardware counts it. A title's programs load M0
+    /// with their range and address it from zero (`v_mov_b32 v0, 0; s_mov_b32 m0, s2;
+    /// ds_read_b32 v0, v0 gds` in Ghost of Yotei). Only vector instructions: SCC is the guest's.
     fn address(&mut self, d: &Ds, offset: u32, v: u8) -> Result<(), CompileError> {
-        match (d.uses_addr, offset) {
-            (true, 0) => self.vmov(v, Operand::Vgpr(d.addr))?,
-            (true, _) => self.vop2(VOP2_ADD_NC_U32, v, Operand::constant(offset), d.addr)?,
-            (false, _) => self.vmov(v, Operand::constant(offset))?,
+        self.vmov(v, Operand::M0)?;
+        self.vop2(VOP2_LSHRREV_B32, v, Operand::InlineInt(16), v)?;
+        if d.uses_addr {
+            self.vop2(VOP2_ADD_NC_U32, v, Operand::Vgpr(d.addr), v)?;
+        }
+        if offset != 0 {
+            self.vop2(VOP2_ADD_NC_U32, v, Operand::constant(offset), v)?;
         }
         self.vop2(VOP2_AND_B32, v, Operand::constant(GDS_BYTES - 1), v)
     }

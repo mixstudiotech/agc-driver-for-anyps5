@@ -11,3 +11,5 @@ proc-macro = true
 
 [dependencies]
 serde_json = "1"
+# The name patterns of the register class list (`agc/register_classes.json`).
+regex-lite = "0.1"

@@ -25,8 +25,6 @@ use std::fmt::Write;
 use std::io::Read;
 
 const BUNDLE: &[u8] = include_bytes!("../xml/AMD_GPU_MR_ISA_XML_2026_08_06.zip");
-/// The host architectures (decisions D16); the PS5 guest ISA is decoded by hand.
-const ARCHITECTURES: &[&str] = &["rdna3", "rdna3_5", "rdna4"];
 /// `InstructionFlags` children, in the order of their flag bits.
 const FLAGS: &[&str] = &[
     "IsBranch",
@@ -61,10 +59,16 @@ fn arguments(input: TokenStream) -> Result<(String, String), String> {
 }
 
 fn read_xml(architecture: &str) -> Result<String, String> {
+    // Module names are driver identifiers. The vendor archive uses RDNA revisions.
+    let revision = match architecture {
+        "rdna3" => "3",
+        "rdna3_5" => "3_5",
+        "gfx12" => "4",
+        _ => return Err(format!("isa!: unknown architecture `{architecture}`")),
+    };
+    let member = format!("amdgpu_isa_rdna{revision}.xml");
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(BUNDLE)).map_err(|error| error.to_string())?;
-    let mut file = archive
-        .by_name(&format!("amdgpu_isa_{architecture}.xml"))
-        .map_err(|error| format!("amdgpu_isa_{architecture}.xml: {error}"))?;
+    let mut file = archive.by_name(&member).map_err(|error| format!("{member}: {error}"))?;
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(|error| error.to_string())?;
     Ok(text)
@@ -200,9 +204,6 @@ fn encodings(path: &str, isa: Node) -> Result<(String, HashMap<String, usize>), 
 
 fn generate(input: TokenStream) -> Result<String, String> {
     let (architecture, path) = arguments(input)?;
-    if !ARCHITECTURES.contains(&architecture.as_str()) {
-        return Err(format!("isa!: no `{architecture}` (have {ARCHITECTURES:?})"));
-    }
     let xml = read_xml(&architecture)?;
     let document = roxmltree::Document::parse(&xml).map_err(|error| format!("{architecture}: {error}"))?;
     let isa = need(document.root_element(), "ISA")?;

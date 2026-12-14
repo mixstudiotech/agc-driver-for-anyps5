@@ -1,7 +1,8 @@
 //! Guest gfx10 DCC/HTILE states that can be materialized into an uncompressed host surface.
 //!
-//! The encodings follow Mesa `src/amd/common/ac_descriptors.h` and RADV's
-//! `meta/radv_meta_clear.c`. gfx11 clear codes are deliberately not used to interpret guest
+//! The layouts follow Mesa `src/amd/common/ac_descriptors.h` and RADV's
+//! `meta/radv_meta_clear.c`. The AGC encoder determines the guest HiZ quantization.
+//! gfx11 clear codes are deliberately not used to interpret guest
 //! metadata. Real block compression, comp-to-single and nonuniform metadata need metadata
 //! address equations and decompression; they are refused rather than read as ordinary texels.
 
@@ -243,7 +244,10 @@ pub fn classify_htile(
         if !clear_depth.is_finite() || !(0.0..=1.0).contains(&clear_depth) {
             return Err(Error::invalid("DB_DEPTH_CLEAR is outside [0, 1]"));
         }
-        let z = (clear_depth * 16383.0).round() as u32;
+        // AGC Core::Encoder::encodeHtileZValue truncates at 14 fractional
+        // bits and saturates 1.0. PAL and RADV round to the nearest UNORM14
+        // instead, which can select a neighbouring bin for guest fills.
+        let z = ((clear_depth * 16384.0) as u32).min(0x3fff);
         let clear = if depth_only {
             (z << 4) | (z << 18)
         } else {

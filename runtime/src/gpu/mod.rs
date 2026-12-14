@@ -1,5 +1,4 @@
-//! The native gfx11.5 (gfx1151) graphics path: the per-submission state block and host PM4
-//! emission with a register log.
+//! Host GPU execution: PM4 for driver-owned work, queue preambles, and register shadowing.
 
 pub mod agc;
 pub mod kernels;

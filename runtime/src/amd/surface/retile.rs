@@ -83,11 +83,6 @@ pub fn clear_dispatches(
 
 /// The 32 parameter dwords of one layout (see `gpu/kernels/element_copy.s`).
 fn layout_params(layout: &SurfaceLayout, base: u64, level: u32) -> Result<[u32; 32]> {
-    if layout.is_thick() {
-        return Err(Error::unsupported(
-            "the element-copy kernel does not address thick (3D-block) layouts",
-        ));
-    }
     if layout.slice_stride() > u64::from(u32::MAX) {
         return Err(Error::unsupported(format!(
             "the element-copy kernel offsets slices of at most 4 GiB, not {} bytes",
@@ -123,6 +118,11 @@ fn layout_params(layout: &SurfaceLayout, base: u64, level: u32) -> Result<[u32; 
         tail_y,
         layout.pipe_bank_xor_bytes(),
     ]);
+    // A thick volume's slices share blocks: the slice stride steps over slabs of block-depth
+    // slices, and the slice bits of the equation place the slice inside its block.
+    if layout.is_thick() {
+        words[15] = layout.block_extent()[2].trailing_zeros();
+    }
     words[16..].copy_from_slice(&layout.equation());
     Ok(words)
 }

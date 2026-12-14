@@ -204,13 +204,105 @@ fn mac_operands(ctx: &Ctx<'_>, inst: &Instruction) -> Result<Mac, CompileError> 
     }
 }
 
+/// The extension of a VOP2 instruction.
+fn vop2_ext(inst: &Instruction) -> VopExt {
+    match inst.fields {
+        Fields::Vop2 { ext, .. } => ext,
+        _ => VopExt::None,
+    }
+}
+
+/// The SDWA form of `v_mac_f32` or `v_mac_legacy_f32` (`mul` its multiply): fused where the
+/// precision allows it, otherwise the multiply and the add.
+fn sdwa_mac(ctx: &mut Ctx<'_>, inst: &Instruction, mul: u16, legacy: bool) -> Result<(), CompileError> {
+    let core = if !legacy && ctx.precision == PrecisionMode::Fused {
+        sdwa::Core::Fused(vop3_only(ctx.target, VOP3_FMA_F32))
+    } else {
+        sdwa::Core::Unfused {
+            mul: VOP3_VOP2_BASE + vop2_op(ctx.target, mul),
+            add: VOP3_VOP2_BASE + vop2_op(ctx.target, VOP2_ADD_F32),
+            legacy,
+        }
+    };
+    sdwa::expand_with(ctx, inst, core)
+}
+
+/// The DPP form of `v_mac_f32` or `v_mac_legacy_f32` (`mul` its multiply), the product rounded
+/// on its own: the multiply keeps the DPP control and writes a temporary; the add runs on the
+/// lanes the control let write, found by a move with the same control of 1 over a preset 2 (a
+/// lane fetching from outside its row with bound_ctrl writes 0, and still counts). EXEC, VCC and
+/// SCC are kept.
+fn dpp_mac(ctx: &mut Ctx<'_>, inst: &Instruction, mul: u16, legacy: bool) -> Result<(), CompileError> {
+    const VOPC_CMP_NE_U32: u16 = 0xc5;
+    const SOP1_MOV_B32: u16 = 0x03;
+    const SOP1_MOV_B64: u16 = 0x04;
+    const SOP1_AND_SAVEEXEC_B32: u16 = 0x3c;
+    const SOP1_AND_SAVEEXEC_B64: u16 = 0x24;
+    let Fields::Vop2 { vdst, src0, vsrc1, ext, .. } = inst.fields else {
+        return Err(unsupported(inst, ctx.target, "malformed MAC"));
+    };
+    let v = ctx.regs.scratch_vgprs(3)?;
+    let (product, flag, one) = (Operand::Vgpr(v), Operand::Vgpr(v + 1), Operand::Vgpr(v + 2));
+    let s = ctx.transient_sgprs(inst, 5)?;
+    let (saved_exec, saved_vcc, saved_scc) = (Operand::Sgpr(s), Operand::Sgpr(s + 2), Operand::Sgpr(s + 4));
+    let (mov, saveexec) = if ctx.wave64 {
+        (SOP1_MOV_B64, SOP1_AND_SAVEEXEC_B64)
+    } else {
+        (SOP1_MOV_B32, SOP1_AND_SAVEEXEC_B32)
+    };
+    let vmov = |ctx: &mut Ctx<'_>, vdst, src0, ext| {
+        ctx.lower_gfx1013(inst, F::Vop1, opcodes::VOP1_MOV_B32, Fields::Vop1 { vdst, src0, ext })
+    };
+    let lane_ext = match ext {
+        VopExt::Dpp16(d) => VopExt::Dpp16(crate::ir::Dpp16 {
+            src0_neg: false,
+            src0_abs: false,
+            src1_neg: false,
+            src1_abs: false,
+            ..d
+        }),
+        other => other,
+    };
+    vmov(ctx, flag, Operand::InlineInt(2), VopExt::None)?;
+    vmov(ctx, one, Operand::InlineInt(1), VopExt::None)?;
+    vmov(ctx, flag, one, lane_ext)?;
+    let restore = if legacy { Some(ctx.enter_f32_flush(inst)?) } else { None };
+    let multiply = Fields::Vop2 { vdst: product, src0, vsrc1, constant: None, ext };
+    ctx.lower_gfx1013(inst, F::Vop2, mul, multiply)?;
+    ctx.scalar_select(inst, saved_scc)?;
+    ctx.lower_gfx1013(inst, F::Sop1, mov, Fields::Sop1 { sdst: saved_vcc, src0: Operand::VccLo })?;
+    let wrote = Fields::Vopc { sdst: Operand::VccLo, src0: Operand::InlineInt(2), vsrc1: flag, ext: VopExt::None };
+    ctx.lower_gfx1013(inst, F::Vopc, VOPC_CMP_NE_U32, wrote)?;
+    ctx.lower_gfx1013(inst, F::Sop1, saveexec, Fields::Sop1 { sdst: saved_exec, src0: Operand::VccLo })?;
+    let add = Fields::Vop2 { vdst, src0: product, vsrc1: vdst, constant: None, ext: VopExt::None };
+    ctx.lower_gfx1013(inst, F::Vop2, VOP2_ADD_F32, add)?;
+    if let Some(restore) = restore {
+        ctx.leave_f32_flush(inst, restore)?;
+    }
+    ctx.lower_gfx1013(inst, F::Sop1, mov, Fields::Sop1 { sdst: Operand::ExecLo, src0: saved_exec })?;
+    ctx.lower_gfx1013(inst, F::Sop1, mov, Fields::Sop1 { sdst: Operand::VccLo, src0: saved_vcc })?;
+    let scc = Fields::Sopc { src0: saved_scc, src1: Operand::InlineInt(0) };
+    ctx.lower_gfx1013(inst, F::Sopc, super::SOPC_CMP_LG_U32, scc)
+}
+
 fn alu_rule(ctx: &mut Ctx<'_>, inst: &Instruction, rule: Rule) -> Result<(), CompileError> {
     match rule {
-        Rule::MacLegacy => {
-            let m = mac_operands(ctx, inst)?;
-            legacy_mad(ctx, inst, m)
-        }
+        Rule::MacLegacy => match vop2_ext(inst) {
+            VopExt::Sdwa(_) => sdwa_mac(ctx, inst, VOP2_MUL_LEGACY_F32, true),
+            VopExt::Dpp16(_) | VopExt::Dpp8 { .. } => dpp_mac(ctx, inst, VOP2_MUL_LEGACY_F32, true),
+            VopExt::None => {
+                let m = mac_operands(ctx, inst)?;
+                legacy_mad(ctx, inst, m)
+            }
+        },
         Rule::Mac => {
+            match vop2_ext(inst) {
+                VopExt::Sdwa(_) => return sdwa_mac(ctx, inst, VOP2_MUL_F32, false),
+                VopExt::Dpp16(_) | VopExt::Dpp8 { .. } if ctx.precision == PrecisionMode::Exact => {
+                    return dpp_mac(ctx, inst, VOP2_MUL_F32, false)
+                }
+                _ => {}
+            }
             if ctx.precision == PrecisionMode::Exact {
                 let m = mac_operands(ctx, inst)?;
                 return unfused_mad(ctx, inst, VOP2_MUL_F32, m);

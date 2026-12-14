@@ -1,22 +1,26 @@
-//! The guest's graphics events (`sceAgcDriverAddEqEvent`; PLAN P3.4 step 3d): event queues
-//! registered for a GPU queue's end-of-pipe interrupts, triggered through libkernel. Registrations
-//! change rarely and are read at every interrupt: they live in atomic slots, and a deleted one is
-//! leaked rather than freed, so a reader that loaded it may still use it.
+//! The guest's graphics events (`sceAgcDriverAddEqEvent`): event queues registered for a GPU
+//! queue's end-of-pipe interrupts, triggered through libkernel when a batch of the queue
+//! completes and an interrupt has executed since the event's last trigger (PLAN.html §12).
+//! Registrations change rarely and are read at every completion: they live in atomic slots, and
+//! a deleted one is leaked rather than freed, so a reader that loaded it may still use it.
 
 use super::anyps5::{EventQueues, EVFILT_GRAPHICS_CORE, EV_ADD, EV_CLEAR};
 use super::flips::{interrupt_data, Failure, Outcome};
 use super::interface::result;
+use crate::residency::Queue;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 /// Graphics events registered at once.
 const SLOTS: usize = 128;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 struct Registration {
     queue_handle: i64,
     queue: u32,
     ident: u64,
+    /// The interrupt stamp its last trigger saw.
+    seen: AtomicU64,
 }
 
 /// The event queues waiting for each GPU queue's interrupts.
@@ -31,11 +35,10 @@ impl Default for Registrations {
 }
 
 impl Registrations {
-    fn each(&self) -> impl Iterator<Item = (&AtomicPtr<Registration>, Registration)> {
+    fn each(&self) -> impl Iterator<Item = (&AtomicPtr<Registration>, &Registration)> {
         self.slots.iter().filter_map(|slot| {
-            let pointer = slot.load(Ordering::Acquire);
             // SAFETY: registrations are never freed.
-            (!pointer.is_null()).then(|| (slot, unsafe { *pointer }))
+            unsafe { slot.load(Ordering::Acquire).as_ref() }.map(|registration| (slot, registration))
         })
     }
 
@@ -50,7 +53,7 @@ impl Registrations {
         if self.each().any(|(_, registration)| registration.queue_handle == queue_handle && registration.ident == ident) {
             return Ok(());
         }
-        let registration = Box::into_raw(Box::new(Registration { queue_handle, queue, ident }));
+        let registration = Box::into_raw(Box::new(Registration { queue_handle, queue, ident, seen: AtomicU64::new(0) }));
         for slot in &self.slots {
             if slot.compare_exchange(std::ptr::null_mut(), registration, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                 return Ok(());
@@ -76,11 +79,13 @@ impl Registrations {
         Ok(())
     }
 
-    /// Triggers the events registered for GPU queue `queue` with an interrupt of `context`.
-    pub fn interrupt(&self, queues: &dyn EventQueues, queue: u32, context: u32) {
+    /// A batch of `queue` completed while the interrupt block held `stamp` and `context`:
+    /// triggers the events registered for the queue that have not seen this stamp. An event
+    /// registered after interrupts have executed is triggered at its queue's first completion.
+    pub fn completed(&self, queues: &dyn EventQueues, queue: Queue, stamp: u64, context: u32) {
         for (_, registration) in self.each() {
-            if registration.queue == queue {
-                let mut data = interrupt_data(queue, context);
+            if Queue::from_guest(registration.queue) == queue && registration.seen.swap(stamp, Ordering::AcqRel) != stamp {
+                let mut data = interrupt_data(registration.queue, context);
                 queues.trigger(registration.queue_handle, registration.ident, EVFILT_GRAPHICS_CORE, &mut data);
             }
         }

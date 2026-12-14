@@ -3,15 +3,11 @@
 //! The device worker converts render surfaces and captures overlays on the GPU. D3D12 copies
 //! shared interchange slots and presents; there is no CPU pixel conversion or GDI fallback.
 
-
-pub mod audit;
 pub mod canvas;
 pub mod d3d12;
 mod display;
 pub(crate) use display::display_buffer_size;
-pub(crate) use display::guest_kernel_layout;
-pub(crate) use display::host_kernel_layout;
-pub(crate) use display::diagnostic_host_layout;
+pub(crate) use display::{guest_kernel_layout, host_kernel_layout, is_display_layout};
 pub mod handoff;
 pub mod kernels;
 pub mod native;
@@ -50,4 +46,3 @@ impl Default for DisplayBufferDesc {
         }
     }
 }
-

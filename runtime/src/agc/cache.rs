@@ -1,6 +1,6 @@
 //! An insert-only map from 64-bit content keys to shared values, for state that recordings on
-//! any thread reuse (translated draw states, state IBs): fixed capacity, linear probing, keys
-//! claimed with CAS, values published with a release store (D13: no locks).
+//! any thread reuse (fused shaders, converted register tables): fixed capacity, linear probing,
+//! keys claimed with CAS, values published with a release store.
 //!
 //! Key 0 is reserved for empty slots; callers fold it into another key. The last quarter of the
 //! table stays empty so a miss remains bounded when new states stop being cached.

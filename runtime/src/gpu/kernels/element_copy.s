@@ -5,12 +5,18 @@
 // group id = (x / 64, y, slice).
 //
 // s[0:1]  parameter block (68 dwords): source layout at dword 0, destination layout at 32,
-//         then width, height, log2 of the element bytes, flags (1 = fill, 2 = comp-to-single).
+//         then width, height, log2 of the element bytes, flags (1 = fill, 2 = comp-to-single,
+//         4 = clip). Clip takes an absolute destination GPUVA interval [begin, end) from
+//         dwords 43..46 (begin lo/hi, end lo/hi), the destination layout's unused words 11..14.
+//         Only complete elements inside the interval access memory; wrapped addresses and
+//         clipped element sizes other than 1, 2, 4, 8 or 16 bytes access no memory.
 //         Fill reads a 16-byte texel from source-layout dwords 11..14 instead of source memory.
-// layout: base (2), slice stride (2), pitch (elements of linear levels, blocks of tiled ones),
-//         log2 block width, log2 block height, log2 block bytes, tail origin x, tail origin y,
-//         pipe/bank XOR in bytes, 5 unused, then 16 equation masks at dword 16 (x bits 0-11,
-//         y bits 12-23, slice bits 24-31). Linear levels are 1x1-element blocks with zero masks.
+// layout: base (2), slice stride (2: between layers, or slabs of block-depth slices of a thick
+//         volume), pitch (elements of linear levels, blocks of tiled ones), log2 block width,
+//         log2 block height, log2 block bytes, tail origin x, tail origin y, pipe/bank XOR in
+//         bytes, 4 unused, log2 block depth (0 but for thick volumes), then 16 equation masks at
+//         dword 16 (x bits 0-11, y bits 12-23, slice bits 24-31). Linear levels are 1x1-element
+//         blocks with zero masks.
 // s2, s3, s4: group id x, y, z.  v0: thread id x.
 
   .text
@@ -107,9 +113,10 @@
   v_add_nc_u32 v6, s80, v6
   v_lshlrev_b32 v6, s15, v6
   v_add_nc_u32 v5, v6, v5
-  s_mul_i32 s80, s4, s10
-  s_mul_hi_u32 s81, s4, s10
-  s_mul_i32 s82, s4, s11
+  s_lshr_b32 s83, s4, s23
+  s_mul_i32 s80, s83, s10
+  s_mul_hi_u32 s81, s83, s10
+  s_mul_i32 s82, s83, s11
   s_add_u32 s81, s81, s82
   s_add_u32 s80, s80, s8
   s_addc_u32 s81, s81, s9
@@ -196,15 +203,34 @@
   v_add_nc_u32 v6, s80, v6
   v_lshlrev_b32 v6, s47, v6
   v_add_nc_u32 v5, v6, v5
-  s_mul_i32 s80, s4, s42
-  s_mul_hi_u32 s81, s4, s42
-  s_mul_i32 s82, s4, s43
+  s_lshr_b32 s83, s4, s55
+  s_mul_i32 s80, s83, s42
+  s_mul_hi_u32 s81, s83, s42
+  s_mul_i32 s82, s83, s43
   s_add_u32 s81, s81, s82
   s_add_u32 s80, s80, s40
   s_addc_u32 s81, s81, s41
   v_add_co_u32 v14, vcc, s80, v5
   v_mov_b32 v15, s81
   v_add_co_ci_u32 v15, vcc, 0, v15, vcc
+  // Clip before source loads, comp-to-single source adjustment, or fill stores.
+  s_bitcmp1_b32 s75, 2
+  s_cbranch_scc0 clip_done
+  s_cmp_ge_u32 s74, 5
+  s_cbranch_scc1 done
+  s_mov_b32 s76, s51
+  s_mov_b32 s77, s52
+  s_mov_b32 s80, s53
+  s_mov_b32 s81, s54
+  s_mov_b32 s82, 1
+  s_lshl_b32 s82, s82, s74
+  v_add_co_u32 v16, vcc, s82, v14
+  v_add_co_ci_u32 v17, vcc, 0, v15, vcc
+  v_cmpx_le_u64 s[76:77], v[14:15]
+  v_cmpx_ge_u64 s[80:81], v[16:17]
+  v_cmpx_le_u64 v[14:15], v[16:17]
+  s_cbranch_execz done
+clip_done:
   s_bitcmp1_b32 s75, 0
   s_cbranch_scc1 fill
   s_bitcmp1_b32 s75, 1

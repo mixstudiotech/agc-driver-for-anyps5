@@ -1,9 +1,8 @@
 //! Host PM4 the driver builds for itself, in a growing buffer: queue preambles and presentation
-//! passes. The packets follow radv and come from the definitions generated from Mesa (decisions
-//! D17).
+//! passes. The packets follow radv and use the definitions generated from Mesa.
 
 use super::regs::HostRegister;
-use crate::agc::header;
+use crate::agc::{cmd::HostGeneration, header};
 use crate::amd::defs::{cp_gfx11 as cp, pkt3};
 use crate::ir::RegisterBank;
 use crate::{Error, Result};
@@ -47,14 +46,30 @@ pub mod gcr {
 }
 
 /// A stream of host packets.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PacketStream {
     words: Vec<u32>,
     /// Runs on a compute queue (MEC), whose packets lack some of the graphics fields.
     compute: bool,
+    host: HostGeneration,
+}
+
+impl Default for PacketStream {
+    fn default() -> Self {
+        Self::for_host(HostGeneration::Gfx115, false)
+    }
 }
 
 impl PacketStream {
+    pub fn for_host(host: HostGeneration, compute: bool) -> Self {
+        Self { words: Vec::new(), compute, host }
+    }
+
+    pub fn pad_to(&mut self, dwords: usize, prefix: usize) {
+        let end = (prefix + self.words.len()).next_multiple_of(dwords) - prefix;
+        self.words.resize(end, 0xffff1000);
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -64,8 +79,17 @@ impl PacketStream {
         Self { compute: true, ..Self::default() }
     }
 
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.words.reserve(additional);
+    }
+
     pub fn words(&self) -> &[u32] {
         &self.words
+    }
+
+    /// Whether the stream is for a compute queue.
+    pub fn is_compute(&self) -> bool {
+        self.compute
     }
 
     pub fn into_words(self) -> Vec<u32> {
@@ -80,10 +104,30 @@ impl PacketStream {
         Ok(&mut self.words[at..])
     }
 
+    /// Whole packets built elsewhere.
+    pub fn extend(&mut self, words: &[u32]) {
+        self.words.extend_from_slice(words);
+    }
+
     /// A packet the caller built: `flags` go in the low bits of its header.
     pub fn raw_packet(&mut self, opcode: u32, flags: u32, body: &[u32]) -> Result<()> {
         self.words.push(header(opcode, body.len() as u32 + 1, flags)?);
         self.words.extend_from_slice(body);
+        Ok(())
+    }
+
+    /// Confirm a contiguous run from the queue's initialization image.
+    pub(crate) fn write_confirmed(&mut self, address: u64, data: &[u32]) -> Result<()> {
+        use cp::pfp::WRITE_DATA as W;
+        if data.is_empty() || data.len() > 0x3ffd || address & 3 != 0 {
+            return Err(Error::invalid("invalid WRITE_DATA run"));
+        }
+        let packet = self.packet(W::OPCODE, 4 + data.len() as u32)?;
+        W::DST_SEL.set(packet, W::enums::dst_sel::MEMORY);
+        W::WR_CONFIRM.set(packet, 1);
+        packet[2] = address as u32;
+        packet[3] = (address >> 32) as u32;
+        packet[4..].copy_from_slice(data);
         Ok(())
     }
 
@@ -92,10 +136,11 @@ impl PacketStream {
         if values.is_empty() || dword.checked_add(values.len() as u32).is_none_or(|end| end > bank.size()) {
             return Err(Error::invalid(format!("register run {bank:?} 0x{dword:x}+{} is out of range", values.len())));
         }
-        let mut body = Vec::with_capacity(values.len() + 1);
-        body.push(dword);
-        body.extend_from_slice(values);
-        self.raw_packet(bank.set_opcode(), 0, &body)
+        let word = header(bank.set_opcode(), values.len() as u32 + 2, 0)?;
+        self.words.reserve(values.len() + 2);
+        self.words.extend([word, dword]);
+        self.words.extend_from_slice(values);
+        Ok(())
     }
 
     /// Writes element 0 of `register`.
@@ -113,22 +158,32 @@ impl PacketStream {
         self.raw_packet(pkt3::CONTEXT_CONTROL, 0, &[0x8000_0000, 0x8000_0000])
     }
 
-    /// EVENT_WRITE without a payload.
+    /// EVENT_WRITE without a payload. On a compute stream a CS_PARTIAL_FLUSH takes PAL's MEC form
+    /// (`CmdUtil::BuildNonSampleEventWrite`): `offload_enable` lets the scheduler take the waiting
+    /// queue off its hardware slot until its dispatches have drained.
     pub fn event_write(&mut self, event_type: u32, index: u32) -> Result<()> {
         use cp::pfp::EVENT_WRITE as E;
+        let offload = self.compute && event_type == event::CS_PARTIAL_FLUSH;
         let packet = self.packet(E::OPCODE, 2)?;
         E::EVENT_TYPE.set(packet, event_type);
         E::EVENT_INDEX.set(packet, index);
+        if offload {
+            cp::mec::EVENT_WRITE::OFFLOAD_ENABLE.set(packet, 1);
+        }
         Ok(())
     }
 
     /// EVENT_WRITE PIXEL_PIPE_STAT_CONTROL: occlusion counters at a 128-bit stride per render
     /// backend, enabled for `render_backends` of them.
     pub fn pixel_pipe_stat_control(&mut self, render_backends: u32) -> Result<()> {
+        let instances = if render_backends >= 64 { u64::MAX } else { (1u64 << render_backends) - 1 };
+        self.pixel_pipe_stat_mask(instances)
+    }
+
+    pub fn pixel_pipe_stat_mask(&mut self, instances: u64) -> Result<()> {
         use cp::pfp::EVENT_WRITE as E;
         const STRIDE_128_BITS: u32 = 2 << 9;
         const INSTANCE_ENABLE_SHIFT: u32 = 11;
-        let instances = if render_backends >= 64 { u64::MAX } else { (1u64 << render_backends) - 1 };
         let packet = self.packet(E::OPCODE, 4)?;
         E::EVENT_TYPE.set(packet, event::PIXEL_PIPE_STAT_CONTROL);
         E::EVENT_INDEX.set(packet, E::enums::event_index::PIXEL_PIPE_STAT_CONTROL_OR_DUMP);
@@ -146,25 +201,12 @@ impl PacketStream {
     /// RELEASE_MEM of `event_type` in PWS form with cache `actions` (RELEASE_MEM_OP bits).
     pub fn release_mem_pws(&mut self, event_type: u32, actions: u32) -> Result<()> {
         use cp::meg::RELEASE_MEM as R;
+        let actions = self.host.release_actions(actions);
         let packet = self.packet(R::OPCODE, R::WORDS)?;
         R::EVENT_TYPE.set(packet, event_type);
         R::EVENT_INDEX.set(packet, R::enums::event_index::END_OF_PIPE);
         packet[1] |= actions;
         R::PWS_ENABLE.set(packet, 1);
-        Ok(())
-    }
-
-    /// RELEASE_MEM writing the GPU clock to `target` once the work before it has finished: radv's
-    /// `radv_write_timestamp` at the bottom of the pipe.
-    pub fn release_timestamp(&mut self, target: u64) -> Result<()> {
-        use cp::meg::RELEASE_MEM as R;
-        let packet = self.packet(R::OPCODE, R::WORDS)?;
-        R::EVENT_TYPE.set(packet, event::BOTTOM_OF_PIPE_TS);
-        R::EVENT_INDEX.set(packet, R::enums::event_index::END_OF_PIPE);
-        R::DATA_SEL.set(packet, R::enums::data_sel::SEND_GPU_CLOCK_COUNTER);
-        R::INT_SEL.set(packet, R::enums::int_sel::SEND_DATA_AND_WRITE_CONFIRM);
-        packet[3] = target as u32;
-        packet[4] = (target >> 32) as u32;
         Ok(())
     }
 
@@ -181,6 +223,27 @@ impl PacketStream {
         C::WR_CONFIRM.set(packet, 1);
         packet[4] = target as u32;
         packet[5] = (target >> 32) as u32;
+        Ok(())
+    }
+
+    /// WAIT_REG_MEM on memory by the micro engine (the MEC on a compute queue): waits until the
+    /// 32-bit word at `address` is at least `reference`. gfx11 uses NOA (D103). gfx12
+    /// interprets those bits as a temporal hint and keeps the default for the uncached label.
+    pub fn wait_memory_at_least(&mut self, address: u64, reference: u32, poll: u32) -> Result<()> {
+        use cp::pfp::WAIT_REG_MEM as W;
+        if address & 3 != 0 {
+            return Err(Error::invalid("a memory wait needs an aligned 32-bit word"));
+        }
+        let noa = self.host == HostGeneration::Gfx115;
+        let packet = self.packet(W::OPCODE, W::WORDS)?;
+        W::FUNCTION.set(packet, W::enums::function::GREATER_THAN_OR_EQUAL_REFERENCE_VALUE);
+        W::MEM_SPACE.set(packet, W::enums::mem_space::MEMORY_SPACE);
+        if noa { W::CACHE_POLICY.set(packet, W::enums::cache_policy::NOA); }
+        packet[2] = address as u32;
+        packet[3] = (address >> 32) as u32;
+        packet[4] = reference;
+        packet[5] = u32::MAX;
+        packet[6] = poll;
         Ok(())
     }
 
@@ -202,6 +265,7 @@ impl PacketStream {
     /// `ac_emit_cp_acquire_mem`; COHER_SIZE_HI is 8 bits on MEC and 24 on graphics).
     pub fn acquire_mem_global(&mut self, gcr_cntl: u32) -> Result<()> {
         use cp::pfp::ACQUIRE_MEM as A;
+        let gcr_cntl = self.host.acquire_actions(gcr_cntl);
         let size_high = if self.compute { 0xff } else { 0x00ff_ffff };
         let packet = self.packet(A::OPCODE, A::WORDS)?;
         packet[2] = 0xffff_ffff;

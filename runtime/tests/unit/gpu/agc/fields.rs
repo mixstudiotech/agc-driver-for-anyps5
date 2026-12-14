@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn alpha_blending_needs_a_different_sx_companion_than_disabled_blending() {
+    let alpha = (1 << 30) | 4 | (5 << 8);
+    assert_eq!(sx_mrt_blend_opt(0), 0x0600_0600);
+    assert_eq!(SX_BLEND_NO_OPT, 0x0077_0077);
+    assert_eq!(sx_mrt_blend_opt(alpha), 0x0154_0154);
+    assert_eq!(sx_mrt_blend_opt(alpha | (1 << 29) | (4 << 16) | (5 << 24)), 0x0154_0154);
+}
+
+#[test]
 fn ordered_pixel_shading_is_programmed_as_gfx11_takes_it() {
     const PRIMITIVE_ORDERED_PIXEL_SHADER: u32 = 1 << 16;
     const EXEC_IF_OVERLAPPED: u32 = 1 << 17;

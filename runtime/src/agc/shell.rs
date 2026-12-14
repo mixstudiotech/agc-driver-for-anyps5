@@ -1,4 +1,4 @@
-//! Export shells: the `.prx` files the title's loader opens (PLAN P3.4, decisions D7).
+//! Export shells: the `.prx` files the title's loader opens.
 //!
 //! AnyPS5's entry stub loads every module with `LoadLibraryExW(path, 0, 0x1100)` and resolves
 //! each import with `GetProcAddress(module, nid)`. A shell is a PE32+ DLL without code: its export

@@ -9,7 +9,7 @@ Copyright Advanced Micro Devices, Inc.).
 | --- | --- | --- |
 | `gfx10.json` | `src/amd/registers/gfx10.json` | guest registers (PS5, gfx10.1) |
 | `gfx115.json` | `src/amd/registers/gfx115.json` | host registers, RDNA3.5 |
-| `gfx12.json` | `src/amd/registers/gfx12.json` | host registers, RDNA4 |
+| `gfx12.json` | `src/amd/registers/gfx12.json` | host registers, gfx12 |
 | `gfx10-rsrc.json` | `src/amd/registers/gfx10-rsrc.json` | guest buffer, image and sampler descriptors |
 | `gfx11-rsrc.json` | `src/amd/registers/gfx11-rsrc.json` | host descriptors, gfx11 and gfx11.5 |
 | `gfx12-rsrc.json` | `src/amd/registers/gfx12-rsrc.json` | host descriptors, gfx12 |
@@ -19,5 +19,6 @@ Copyright Advanced Micro Devices, Inc.).
 | `packets/cp_pm4_table_data_gfx12.json` | `src/amd/packets/cp_pm4_table_data_gfx12.json` | CP packet layouts, gfx12 hosts |
 | `packets/pm4_it_opcodes_gfx11.h` | `src/amd/packets/pm4_it_opcodes_gfx11.h` | CP packet opcodes, gfx11 |
 | `packets/pm4_it_opcodes_gfx12.h` | `src/amd/packets/pm4_it_opcodes_gfx12.h` | CP packet opcodes, gfx12 |
+| `ac_shadowed_regs.c` | `src/amd/common/ac_shadowed_regs.c` | register ranges the CP register shadow restores (`Gfx11*ShadowRange`); the gfx12 ranges are derived from them and `gfx12.json` |
 
 To update, copy the same files from a newer Mesa and change the commit above.

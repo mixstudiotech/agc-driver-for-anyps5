@@ -1,5 +1,6 @@
-//! Float image min/max on gfx11 through image integer compare-and-swap. Image coordinates and
-//! descriptors stay with the texture unit, including tiled addressing and bounds handling.
+//! Float image min/max on gfx11, and float compare-and-swap on gfx11 and gfx12, through image
+//! integer compare-and-swap. Image coordinates and descriptors stay with the texture unit,
+//! including tiled addressing and bounds handling.
 
 use super::{unsupported, Ctx, LOCAL_LABEL_BASE};
 use crate::ir::{opcodes::flag, Fields, Instruction, InstructionFamily as F, Operand, VopExt};
@@ -11,6 +12,7 @@ const AND_B64: u16 = 0x0f;
 const CSELECT_B64: u16 = 0x0b;
 const ANDN2_B32: u16 = 0x14;
 const ANDN2_B64: u16 = 0x15;
+const CMP_EQ_F32: u16 = 0x02;
 const CMP_LT_U32: u16 = 0xc1;
 const CMP_EQ_U32: u16 = 0xc2;
 const CMP_GT_U32: u16 = 0xc4;
@@ -78,6 +80,77 @@ pub(super) fn lower(ctx: &mut Ctx<'_>, origin: &Instruction, mut image: Instruct
     seq.op(F::Sopc, 0x07, Fields::Sopc { src0: Operand::Sgpr(s + 4), src1: Operand::InlineInt(0) })
 }
 
+/// `image_atomic_fcmpswap` (data {src, cmp}) on gfx11 and gfx12 through image integer
+/// compare-and-swap: the texel is read with an `image_atomic_or` of 0, then stored over where it
+/// still equals `cmp` as a float (so -0 matches +0, and NaN matches nothing) and still holds
+/// what was read; a lane another wave overtook retries with what the compare-and-swap found.
+/// The result is the texel as last read. `image` is the target's `image_atomic_cmpswap` on the
+/// guest's coordinates and descriptors. EXEC, VCC and SCC are kept.
+pub(super) fn fcmpswap(ctx: &mut Ctx<'_>, origin: &Instruction, image: Instruction) -> Result<(), CompileError> {
+    const OR: u16 = 0x13;
+    let Fields::Mimg(guest) = origin.fields else { return Err(unsupported(origin, ctx.target, "malformed float image atomic")) };
+    if guest.dmask != 3 || guest.data_dwords != 2 || guest.d16 || guest.tfe || guest.lwe {
+        return Err(unsupported(origin, ctx.target, "float image compare-and-swap emulation requires a 32-bit operand pair without D16, TFE or LWE"));
+    }
+    let s = ctx.transient_sgprs(origin, 5)?;
+    // v0: the new value, then what the compare-and-swap returns; v1: the texel as read; v2: the
+    // first read.
+    let v = ctx.regs.scratch_vgprs(3)?;
+    let (src, cmp) = (Operand::Vgpr(guest.vdata), guest.vdata + 1);
+    let mut seq = Sequence { ctx, origin, s, v };
+    let mov = if seq.ctx.wave64 { MOV_B64 } else { 0x03 };
+    seq.sop1(mov, Operand::Sgpr(s), Operand::ExecLo)?;
+    seq.sop1(mov, Operand::Sgpr(s + 2), Operand::VccLo)?;
+    seq.ctx.scalar_select(origin, Operand::Sgpr(s + 4))?;
+    seq.mov(2, Operand::InlineInt(0))?;
+    let mut read = image.clone();
+    read.opcode = OR;
+    read.flags &= !flag::CMPSWAP;
+    if let Fields::Mimg(m) = &mut read.fields {
+        m.vdata = v + 2;
+        m.dmask = 1;
+        m.data_dwords = 1;
+        m.glc = true;
+    }
+    seq.ctx.push(read);
+    seq.op(F::Sopp, 0x0c, Fields::Sopp { simm16: super::waitcnt::encode_gfx10(0, 7, 63) })?;
+    seq.mov(1, seq.vgpr(2))?;
+    let loop_at = seq.ctx.out.len();
+    let (loop_label, done_label) = (LOCAL_LABEL_BASE + origin.pc + 1, LOCAL_LABEL_BASE + origin.pc + 3);
+    seq.op(F::Sopp, 0x00, Fields::Sopp { simm16: 0 })?;
+    seq.ctx.out[loop_at].pc = loop_label;
+    // Lanes whose texel differs from cmp as a float are done.
+    let float_equal = Fields::Vopc { sdst: Operand::VccLo, src0: seq.vgpr(1), vsrc1: Operand::Vgpr(cmp), ext: VopExt::None };
+    seq.op(F::Vopc, CMP_EQ_F32, float_equal)?;
+    seq.sop2(if seq.ctx.wave64 { AND_B64 } else { AND_B32 }, Operand::ExecLo, Operand::ExecLo, Operand::VccLo)?;
+    seq.branch(0x08, done_label)?;
+    seq.mov(0, src)?;
+    let mut swap = image;
+    if let Fields::Mimg(m) = &mut swap.fields {
+        m.vdata = v;
+        m.dmask = 3;
+        m.data_dwords = 2;
+        m.glc = true;
+    }
+    swap.flags |= flag::CMPSWAP;
+    seq.ctx.push(swap);
+    seq.op(F::Sopp, 0x0c, Fields::Sopp { simm16: super::waitcnt::encode_gfx10(0, 7, 63) })?;
+    seq.cmp(CMP_EQ_U32, seq.vgpr(0), 1)?;
+    seq.mov(1, seq.vgpr(0))?;
+    seq.sop2(if seq.ctx.wave64 { ANDN2_B64 } else { ANDN2_B32 }, Operand::ExecLo, Operand::ExecLo, Operand::VccLo)?;
+    seq.branch(0x09, loop_label)?;
+    let done_at = seq.ctx.out.len();
+    seq.op(F::Sopp, 0x00, Fields::Sopp { simm16: 0 })?;
+    seq.ctx.out[done_at].pc = done_label;
+    seq.sop1(mov, Operand::ExecLo, Operand::Sgpr(s))?;
+    seq.sop1(mov, Operand::VccLo, Operand::Sgpr(s + 2))?;
+    seq.op(F::Sopc, 0x07, Fields::Sopc { src0: Operand::Sgpr(s + 4), src1: Operand::InlineInt(0) })?;
+    if guest.glc {
+        seq.op(F::Vop1, V_MOV, Fields::Vop1 { vdst: Operand::Vgpr(guest.vdata), src0: seq.vgpr(1), ext: VopExt::None })?;
+    }
+    Ok(())
+}
+
 struct Sequence<'c, 'r, 'i> {
     ctx: &'c mut Ctx<'r>,
     origin: &'i Instruction,
@@ -110,6 +183,15 @@ impl Sequence<'_, '_, '_> {
 
     fn cmp(&mut self, opcode: u16, src0: Operand, src1: u8) -> Result<(), CompileError> {
         self.op(F::Vopc, opcode, Fields::Vopc { sdst: Operand::VccLo, src0, vsrc1: self.vgpr(src1), ext: VopExt::None })
+    }
+
+    /// A branch to a label of the expansion (`opcode`: a gfx1013 SOPP branch).
+    fn branch(&mut self, opcode: u16, label: u32) -> Result<(), CompileError> {
+        self.op(F::Sopp, opcode, Fields::Sopp { simm16: 0 })?;
+        if let Some(last) = self.ctx.out.last_mut() {
+            last.branch_target = Some(label);
+        }
+        Ok(())
     }
 
     fn select(&mut self, dst: u8, no: u8, yes: u8) -> Result<(), CompileError> {

@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 
 use super::{unsupported, HWREG_FLAT_SCR_HI, HWREG_FLAT_SCR_LO, HWREG_ID_MASK, SOPK_SETREG, SOPK_SETREG_IMM32};
 use crate::ir::opcodes::flag;
-use crate::ir::{Fields, Instruction, InstructionFamily as F, Operand, RegFile, ShaderIr};
+use crate::ir::{Fields, Instruction, InstructionFamily as F, JumpTarget, Operand, RegFile, ShaderIr};
 use crate::{CompileError, TargetIsa};
 
 /// What a program does with the scratch wave offset.
@@ -186,7 +186,7 @@ impl WaveOffsetUses {
         };
         let blocks = ir.blocks.len();
         let mut at_entry = vec![Flow::UNREACHED; blocks];
-        if ir.flow.has_dynamic_jumps() {
+        if ir.flow.is_open() {
             // Control can enter blocks in ways the block graph does not show: one state for
             // the whole program, in which nothing is ever forgotten.
             let mut all = entry;
@@ -201,6 +201,14 @@ impl WaveOffsetUses {
             }
             at_entry.fill(all);
         } else {
+            let block_at = |pc| ir.blocks.iter().position(|block| block.start_pc == pc);
+            let returns: Vec<_> = ir.instructions.iter()
+                .filter(|inst| inst.has_flag(flag::CALL))
+                .filter_map(|inst| block_at(inst.pc + 4 * inst.word_count() as u32))
+                .collect();
+            let regions: Vec<_> = ir.layout.regions.iter()
+                .filter_map(|region| block_at(region.start))
+                .collect();
             if let Some(first) = at_entry.first_mut() {
                 *first = entry;
             }
@@ -210,7 +218,18 @@ impl WaveOffsetUses {
                 for inst in &ir.instructions[ir.blocks[id].instructions()] {
                     step(inst, &mut flow, sgpr, wave64, true);
                 }
-                for &next in &ir.blocks[id].successors {
+                let block = &ir.blocks[id];
+                let last = &ir.instructions[block.end - 1];
+                let mut successors = block.successors.clone();
+                // Return addresses and external calls are dynamic, but do not enter arbitrary
+                // instructions. Follow the same return sites and linked-region entries as
+                // cfg::computed, retaining ordinary register kills along every path.
+                match ir.flow.jumps.get(&last.pc) {
+                    Some(JumpTarget::Return) => successors.extend(&returns),
+                    Some(JumpTarget::External) => successors.extend(&regions),
+                    _ => {}
+                }
+                for next in successors {
                     let joined = at_entry[next].join(flow);
                     if joined != at_entry[next] {
                         at_entry[next] = joined;
@@ -219,7 +238,7 @@ impl WaveOffsetUses {
                 }
             }
         }
-        let forget = !ir.flow.has_dynamic_jumps();
+        let forget = !ir.flow.is_open();
         let mut uses = Self::default();
         for block in ir.blocks.iter().filter(|b| b.reachable && at_entry[b.id].reached) {
             let mut flow = at_entry[block.id];

@@ -1,4 +1,4 @@
-//! The libSceAgc exports (PLAN P3.4, decisions D7, D14, D19): SysV functions with the signatures
+//! The libSceAgc exports: SysV functions with the signatures
 //! the SDK's wrappers call, validating as the console library does and recording through the
 //! front end. A failed call logs and returns null (no unwinding crosses the ABI); every
 //! `*GetSize` returns exactly what its builder writes.
@@ -11,6 +11,7 @@ pub mod patch;
 pub mod shader;
 
 use super::target::{Kind, Op, Queue};
+use super::cmd::Encoders;
 use super::{Agc, CommandBuffer, ShaderRegister};
 use crate::ir::RegisterBank;
 use crate::{Error, Result};
@@ -20,7 +21,7 @@ use std::sync::OnceLock;
 
 static AGC: OnceLock<Agc> = OnceLock::new();
 
-/// The front end, created with the host's target on first use (D13: the target is chosen here).
+/// The front end chooses the host's target on first use.
 pub fn agc() -> &'static Agc {
     AGC.get_or_init(|| Agc::new(crate::gpu::agc::default_target()))
 }
@@ -31,7 +32,7 @@ const REPORT_LIMIT: u32 = 64;
 
 pub(crate) fn report(function: &str, message: &str) {
     if REPORTED.fetch_add(1, Ordering::Relaxed) < REPORT_LIMIT {
-        eprintln!("[agc] {function}: {message}");
+        crate::diag!("[agc] {function}: {message}");
     }
 }
 
@@ -50,16 +51,16 @@ pub(crate) fn guard<T>(function: &str, fallback: T, body: impl FnOnce() -> Resul
     }
 }
 
-/// Records `op` into `buffer` for `function`.
+/// Records `op` into `buffer` for `function`: host PM4 at the buffer's up cursor (PLAN §5).
 pub(crate) fn emit(buffer: *mut CommandBuffer, queue: Queue, op: &Op<'_>, function: &str) -> *mut u32 {
     // SAFETY: the title passes its own command buffer, as to the console library.
-    guard(function, std::ptr::null_mut(), || unsafe { agc().emit(buffer, queue, op, function) })
+    guard(function, std::ptr::null_mut(), || unsafe { Encoders::get()?.encoder().record(buffer, queue, op, function) })
 }
 
-/// Bytes an op of `kind` takes.
-pub(crate) fn size_of(kind: Kind, function: &str) -> u32 {
+/// Bytes the longest command of `kind` takes on `queue`: what a GetSize export returns (D72).
+pub(crate) fn size_of(kind: Kind, queue: Queue, function: &str) -> u32 {
     guard(function, 0, || {
-        let dwords = agc().target.footprint(kind)?;
+        let dwords = Encoders::get()?.encoder().bound(kind, queue)?;
         dwords
             .checked_mul(4)
             .ok_or_else(|| Error::invalid(format!("{function}: size overflow")))
@@ -144,7 +145,7 @@ fn pairs_size(count: u32, function: &str) -> u32 {
         report(function, "register list size overflow");
         return 0;
     }
-    size_of(Kind::SetRegisterPairs { bank: RegisterBank::Shader, count }, function)
+    size_of(Kind::SetRegisterPairs { bank: RegisterBank::Shader, count }, Queue::Any, function)
 }
 
 #[macro_export]
@@ -167,13 +168,13 @@ agc_export! { fn sceAgcDcbSetUcRegisterDirect(buffer: *mut CommandBuffer, regist
     register_direct(buffer, RegisterBank::UserConfig, register, "sceAgcDcbSetUcRegisterDirect")
 } }
 agc_export! { fn sceAgcDcbSetShRegisterDirectGetSize() -> u32 {
-    size_of(Kind::SetRegisters { bank: RegisterBank::Shader, count: 1 }, "sceAgcDcbSetShRegisterDirectGetSize")
+    size_of(Kind::SetRegisters { bank: RegisterBank::Shader, count: 1 }, Queue::Graphics, "sceAgcDcbSetShRegisterDirectGetSize")
 } }
 agc_export! { fn sceAgcDcbSetCxRegisterDirectGetSize() -> u32 {
-    size_of(Kind::SetRegisters { bank: RegisterBank::Context, count: 1 }, "sceAgcDcbSetCxRegisterDirectGetSize")
+    size_of(Kind::SetRegisters { bank: RegisterBank::Context, count: 1 }, Queue::Graphics, "sceAgcDcbSetCxRegisterDirectGetSize")
 } }
 agc_export! { fn sceAgcDcbSetUcRegisterDirectGetSize() -> u32 {
-    size_of(Kind::SetRegisters { bank: RegisterBank::UserConfig, count: 1 }, "sceAgcDcbSetUcRegisterDirectGetSize")
+    size_of(Kind::SetRegisters { bank: RegisterBank::UserConfig, count: 1 }, Queue::Graphics, "sceAgcDcbSetUcRegisterDirectGetSize")
 } }
 
 agc_export! { fn sceAgcDcbSetShRegistersIndirect(buffer: *mut CommandBuffer, registers: *const ShaderRegister, count: u32) -> *mut u32 {
@@ -186,13 +187,13 @@ agc_export! { fn sceAgcDcbSetUcRegistersIndirect(buffer: *mut CommandBuffer, reg
     registers_indirect(buffer, RegisterBank::UserConfig, registers, count, "sceAgcDcbSetUcRegistersIndirect")
 } }
 agc_export! { fn sceAgcDcbSetShRegistersIndirectGetSize(_count: u32) -> u32 {
-    size_of(Kind::SetRegistersIndirect { bank: RegisterBank::Shader }, "sceAgcDcbSetShRegistersIndirectGetSize")
+    size_of(Kind::SetRegistersIndirect { bank: RegisterBank::Shader }, Queue::Graphics, "sceAgcDcbSetShRegistersIndirectGetSize")
 } }
 agc_export! { fn sceAgcDcbSetCxRegistersIndirectGetSize(_count: u32) -> u32 {
-    size_of(Kind::SetRegistersIndirect { bank: RegisterBank::Context }, "sceAgcDcbSetCxRegistersIndirectGetSize")
+    size_of(Kind::SetRegistersIndirect { bank: RegisterBank::Context }, Queue::Graphics, "sceAgcDcbSetCxRegistersIndirectGetSize")
 } }
 agc_export! { fn sceAgcDcbSetUcRegistersIndirectGetSize(_count: u32) -> u32 {
-    size_of(Kind::SetRegistersIndirect { bank: RegisterBank::UserConfig }, "sceAgcDcbSetUcRegistersIndirectGetSize")
+    size_of(Kind::SetRegistersIndirect { bank: RegisterBank::UserConfig }, Queue::Graphics, "sceAgcDcbSetUcRegistersIndirectGetSize")
 } }
 
 agc_export! { fn sceAgcCbSetShRegisterRangeDirect(buffer: *mut CommandBuffer, offset: u32, values: *const u32, count: u32) -> *mut u32 {
@@ -202,10 +203,10 @@ agc_export! { fn sceAgcCbSetUcRegisterRangeDirect(buffer: *mut CommandBuffer, of
     register_range(buffer, RegisterBank::UserConfig, offset, values, count, "sceAgcCbSetUcRegisterRangeDirect")
 } }
 agc_export! { fn sceAgcCbSetShRegisterRangeDirectGetSize(count: u32) -> u32 {
-    size_of(Kind::SetRegisters { bank: RegisterBank::Shader, count: count }, "sceAgcCbSetShRegisterRangeDirectGetSize")
+    size_of(Kind::SetRegisters { bank: RegisterBank::Shader, count: count }, Queue::Any, "sceAgcCbSetShRegisterRangeDirectGetSize")
 } }
 agc_export! { fn sceAgcCbSetUcRegisterRangeDirectGetSize(count: u32) -> u32 {
-    size_of(Kind::SetRegisters { bank: RegisterBank::UserConfig, count: count }, "sceAgcCbSetUcRegisterRangeDirectGetSize")
+    size_of(Kind::SetRegisters { bank: RegisterBank::UserConfig, count: count }, Queue::Any, "sceAgcCbSetUcRegisterRangeDirectGetSize")
 } }
 
 agc_export! { fn sceAgcCbSetShRegistersDirect(buffer: *mut CommandBuffer, registers: *const ShaderRegister, count: u32) -> *mut u32 {

@@ -10,12 +10,14 @@ shader crate's `ir::isa_gen` tables record. Each XML's `Document` element says:
 - Release date: 2026-02-20
 - Sensitivity: AMD Public Use.
 
-`isa-proc` reads these architectures from it:
+`isa-proc` reads these architectures from it.
+The original archive uses `amdgpu_isa_rdna{revision}.xml`. The driver maps each
+module to the corresponding revision without modifying the bundle.
 
-| XML | Architecture | Used for |
+| Rust module | XML revision | Used for |
 | --- | --- | --- |
-| `amdgpu_isa_rdna3_5.xml` | AMD RDNA 3.5 | gfx11.5 hosts (Radeon 8060S) |
-| `amdgpu_isa_rdna4.xml` | AMD RDNA 4 | gfx12 hosts |
+| `rdna3_5` | `3_5` | gfx11.5 hosts (Radeon 8060S) |
+| `gfx12` | `4` | gfx12 hosts |
 
 To update, replace the zip with a newer bundle from AMD, rename the file after it, and change
 the name in `src/lib.rs`.

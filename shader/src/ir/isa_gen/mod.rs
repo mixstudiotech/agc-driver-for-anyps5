@@ -29,7 +29,7 @@
 //! - [`gfx1030`]: `gfx1030`, `rdna2`.
 //! - [`gfx1100`]: `gfx1100`, `rdna3`.
 //! - [`gfx1151`]: `gfx1151`, `rdna3_5`.
-//! - [`gfx1200`]: `gfx1200`, `rdna4`.
+//! - [`gfx1200`]: `gfx1200`, `gfx12`.
 //!
 //! LLVM decides which opcodes exist: an opcode is listed when the LLVM assembler accepts one
 //! of its real records on the CPU in wave32 or wave64 mode (and with or without

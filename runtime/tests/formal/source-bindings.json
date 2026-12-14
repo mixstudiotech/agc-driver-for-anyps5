@@ -1,0 +1,41 @@
+{
+  "reviewed_commit": "0086389b2ae6890a33691ded0230ba71561dd21a",
+  "binding": "Exact file bytes; semantic relation to each model is manually reviewed, except parsed queue match arms. Hashes do not prove that relation.",
+  "files": {
+    "runtime/src/backend/mod.rs": "619c517c4f1e30988183af44843508a80374f8bdcbf9fb17645fe0ec2dede56a",
+    "runtime/src/gpu/agc/device.rs": "13c7f74255cb010cb2eb5ec063d68d5a174ade1a886d55dba539ef1d0ad225a3",
+    "runtime/src/scheduler/gpu.rs": "83a2377adf3ffb6caa8168b4d0462802f2173dbdeb3be2494ac8ab570c287508",
+    "runtime/src/residency/wddm.rs": "71db11006bd18476fe35996aff92f63871bed9bf72bb8fabe0ae8cfd1c578f86",
+    "runtime/src/residency/linux.rs": "6ecd909dca7934f79fa5530deb5779e7a0edd133c090344ed52b0410d93edf9a",
+    "runtime/src/gpu/agc/queue/host.rs": "028e172b60dc6b85ac7301a8d20c7e693eedba19c59be36cab1b80b715ca0d8c",
+    "runtime/src/gpu/agc/device/execution.rs": "af5a8d787cfed489af081dc7033b669abb4b4d1412d15aabc9305bca4ff96851",
+    "runtime/src/gpu/agc/queue/reach.rs": "f3f1f332a4e4fe6c1123ee56d7c31e4d0935bafe285f74dd6132d19060dde4f3",
+    "runtime/src/agc/cmd/consts.rs": "3335f994b59ead92dfe3d4884ce5d4b98bb2bdbafe702acb7f0e1d24f32fc299",
+    "runtime/src/gpu/agc/program.rs": "b5b3a2b4d97c585e31733d097c3c6bdddf3e81ab7522b076dd6fc123f7275760",
+    "runtime/src/residency/mod.rs": "a64491c13b3031a1dc79d9670bd4fd0ae71144bf40f0d504b044fe18d59f42f4",
+    "shader/src/regalloc/mod.rs": "0bcf11628ca08c98ae9229e4a0d0dfaa384db33d316585397068092501ab1cbe",
+    "shader/src/lowering/mod.rs": "7bbaa468818b0f72cb401b326372edf847307e7ddea594db197df26d78c0b7ac",
+    "shader/src/lowering/computed.rs": "d0cfc1cae2c28a873ef75a87e1763f1a7fda8c75e176b0392a2fbfc4a10a17c3",
+    "shader/src/encode/mod.rs": "958b0c324b1d64095d74ca1bfa5dbb8881788392b691ac95434a43b1012fb46f"
+  },
+  "baseline": {
+    "commit": "002c8612cf74eef4f0274d14fb30859f12413bde",
+    "files": {
+      "runtime/src/backend/mod.rs": "e964ca445afaeda06cb8e55157a1d963a8a54bfcab484c9ae738ea6d66e9c234",
+      "runtime/src/gpu/agc/device.rs": "b9a498c528e542923688f23ccecd2cfe3bc9b6c1cf276654aa24021085482cb3",
+      "runtime/src/scheduler/gpu.rs": "2881a1e317caac80761092bffffc7a5603724c60f15357536ad2600fca804988",
+      "runtime/src/residency/wddm.rs": "c26f634cd87e436c6c5142a5680ed0e4aab98fbbde46961113b442325691e322",
+      "runtime/src/residency/linux.rs": "a7532a7bc61221f925df9a6834542dc9ca654ad0dd2e8455c1ecd6ce6cdf3783",
+      "runtime/src/gpu/agc/queue/host.rs": "b6a5e57883d3b88f6b94b6be49ea6f47ff60cdd09bdd29e7b539a14e0695d60e",
+      "runtime/src/gpu/agc/device/execution.rs": "ce27daa2848ea96a2a232b7e025b19a40016908a6fb84acfbe5c1d96da425a26",
+      "runtime/src/gpu/agc/queue/reach.rs": "f3f1f332a4e4fe6c1123ee56d7c31e4d0935bafe285f74dd6132d19060dde4f3",
+      "runtime/src/agc/cmd/consts.rs": "0f65e69629fdc74c243ed91afe6dddfb6b970fe7f789f0a6e5ce30c7af5a9c7b",
+      "runtime/src/gpu/agc/program.rs": "30600cb7bfc588fed3479ced9969eab2a58594a78bb06cef9d901c8888ed7955",
+      "runtime/src/residency/mod.rs": "21417c3c4d9b6733d35e494d907130cb8447f36d466ae806e9eb4ea2c3b6f750"
+    }
+  },
+  "implementation": "Four runtime simplifications; comparisons are between baseline and current source-bound models, not an end-to-end Rust proof.",
+  "progress_note": "Shader-progress and failure-input capture do not change the inline protection guards. ProgramCache error paths now retain diagnostic inputs only when APS5_TRACE_DIR is configured; source correspondence re-reviewed.",
+  "computed_borrow_scope": "New array models manually related to scalar-pair capture and borrowed-register restoration. They do not prove instruction encoding, weak memory, hazards, CFG/table construction or GPU execution; separate semantic and hardware tests cover those boundaries.",
+  "sparse_retry_scope": "PRT per-run deferral and lossless retry changes in residency/mod.rs were reviewed separately. Existing models reference its unchanged Queue input domain only; these models do not prove the sparse mapping or retry implementation. Dedicated native WDDM regressions cover that path."
+}

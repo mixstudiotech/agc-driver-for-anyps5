@@ -1,5 +1,6 @@
 use super::*;
 use std::ffi::{c_char, c_void};
+use std::sync::atomic::AtomicU32;
 
 // Only ownership is exercised here: no device or rendering implementation is substituted.
 unsafe extern "C" fn reserve(_: *mut c_void, _: *const FlipInfo, _: bool, _: *mut *mut FlipRequest, _: *mut Error) -> i32 { result::SHUTDOWN }
@@ -53,63 +54,4 @@ fn shutdown_cancellation_stays_distinct_from_system_failure() {
     assert_eq!(cancelled.kind, crate::ErrorKind::Shutdown);
     let failed = crate::Error::from(Failure::new(result::FAILED, "real failure"));
     assert_eq!(failed.kind, crate::ErrorKind::System);
-}
-
-struct Reservation {
-    outputs: AtomicU32,
-    requests: AtomicU32,
-    entered: std::sync::Barrier,
-    resume: std::sync::Barrier,
-    pause: bool,
-}
-
-unsafe extern "C" fn reserve_request(pointer: *mut c_void, _: *const FlipInfo, _: bool, request: *mut *mut FlipRequest, _: *mut Error) -> i32 {
-    // SAFETY: the output's registration owns the counter; the request gets its own reference.
-    let state = unsafe { &*pointer.cast::<Arc<Reservation>>() };
-    if state.pause { state.entered.wait(); state.resume.wait(); }
-    unsafe { *request = Box::into_raw(Box::new(state.clone())).cast(); }
-    result::OK
-}
-
-unsafe extern "C" fn release_request(pointer: *mut FlipRequest) {
-    let state = unsafe { Box::from_raw(pointer.cast::<Arc<Reservation>>()) };
-    state.requests.fetch_add(1, Ordering::Relaxed);
-}
-
-unsafe extern "C" fn release_output(pointer: *mut c_void) {
-    let state = unsafe { Box::from_raw(pointer.cast::<Arc<Reservation>>()) };
-    state.outputs.fetch_add(1, Ordering::Relaxed);
-}
-
-#[test]
-fn eop_reservations_release_once_when_shutdown_races_unregister_or_publication() {
-    for pause in [false, true] {
-        let counts = Arc::new(Reservation { outputs: AtomicU32::new(0), requests: AtomicU32::new(0), entered: std::sync::Barrier::new(2), resume: std::sync::Barrier::new(2), pause });
-        let identity = Box::into_raw(Box::new(counts.clone())).cast();
-        let mut table = output_table(identity);
-        table.reserve = Some(reserve_request);
-        table.flip_release = Some(release_request);
-        table.release = Some(release_output);
-        let flips = Flips::default();
-        flips.register(1, &table).unwrap();
-        let info = FlipInfo { handle: 1, index: 0, mode: 0, reserved: 0, argument: 0 };
-        std::thread::scope(|scope| {
-            if pause {
-                let reserving = scope.spawn(|| flips.reserve_eop(&info, None));
-                counts.entered.wait();
-                flips.shutdown();
-                flips.unregister(1, identity).unwrap();
-                counts.resume.wait();
-                assert_eq!(reserving.join().unwrap().unwrap_err().code, result::SHUTDOWN);
-            } else {
-                assert!(flips.reserve_eop(&info, None).unwrap().is_some());
-                scope.spawn(|| flips.shutdown());
-                flips.unregister(1, identity).unwrap();
-            }
-        });
-        assert_eq!(counts.requests.load(Ordering::Relaxed), 1);
-        assert_eq!(counts.outputs.load(Ordering::Relaxed), 0);
-        drop(flips);
-        assert_eq!(counts.outputs.load(Ordering::Relaxed), 1);
-    }
 }

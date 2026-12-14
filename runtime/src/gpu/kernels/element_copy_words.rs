@@ -2,7 +2,7 @@
 //! with llvm-mc (LLVM 21.1.6, `-arch=amdgcn -mcpu=gfx1013 -mattr=+wavefrontsize64`).
 //! Do not edit by hand.
 
-pub const WORDS: [u32; 338] = [
+pub const WORDS: [u32; 357] = [
     0xf410_0200, // s_load_dwordx16 s[8:23], s[0:1], 0x0
     0xfa00_0000,
     0xf410_0600, // s_load_dwordx16 s[24:39], s[0:1], 0x40
@@ -15,11 +15,11 @@ pub const WORDS: [u32; 338] = [
     0xfa00_0100,
     0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
     0xbf09_4903, // s_cmp_ge_u32 s3, s73
-    0xbf85_0144, // s_cbranch_scc1 done
+    0xbf85_0157, // s_cbranch_scc1 done
     0xd746_0001, // v_lshl_add_u32 v1, s2, 6, v0
     0x0401_0c02,
     0x7da8_0248, // v_cmpx_gt_u32_e32 s72, v1
-    0xbf88_0140, // s_cbranch_execz done
+    0xbf88_0153, // s_cbranch_execz done
     0x874e_ff04, // s_and_b32 s78, s4, 0xff
     0x0000_00ff,
     0x8f4e_984e, // s_lshl_b32 s78, s78, 24
@@ -136,9 +136,10 @@ pub const WORDS: [u32; 338] = [
     0x4a0c_0c50, // v_add_nc_u32_e32 v6, s80, v6
     0x340c_0c0f, // v_lshlrev_b32_e32 v6, s15, v6
     0x4a0a_0b06, // v_add_nc_u32_e32 v5, v6, v5
-    0x9350_0a04, // s_mul_i32 s80, s4, s10
-    0x9ad1_0a04, // s_mul_hi_u32 s81, s4, s10
-    0x9352_0b04, // s_mul_i32 s82, s4, s11
+    0x9053_1704, // s_lshr_b32 s83, s4, s23
+    0x9350_0a53, // s_mul_i32 s80, s83, s10
+    0x9ad1_0a53, // s_mul_hi_u32 s81, s83, s10
+    0x9352_0b53, // s_mul_i32 s82, s83, s11
     0x8051_5251, // s_add_u32 s81, s81, s82
     0x8050_0850, // s_add_u32 s80, s80, s8
     0x8251_0951, // s_addc_u32 s81, s81, s9
@@ -259,9 +260,10 @@ pub const WORDS: [u32; 338] = [
     0x4a0c_0c50, // v_add_nc_u32_e32 v6, s80, v6
     0x340c_0c2f, // v_lshlrev_b32_e32 v6, s47, v6
     0x4a0a_0b06, // v_add_nc_u32_e32 v5, v6, v5
-    0x9350_2a04, // s_mul_i32 s80, s4, s42
-    0x9ad1_2a04, // s_mul_hi_u32 s81, s4, s42
-    0x9352_2b04, // s_mul_i32 s82, s4, s43
+    0x9053_3704, // s_lshr_b32 s83, s4, s55
+    0x9350_2a53, // s_mul_i32 s80, s83, s42
+    0x9ad1_2a53, // s_mul_hi_u32 s81, s83, s42
+    0x9352_2b53, // s_mul_i32 s82, s83, s43
     0x8051_5251, // s_add_u32 s81, s81, s82
     0x8050_2850, // s_add_u32 s80, s80, s40
     0x8251_2951, // s_addc_u32 s81, s81, s41
@@ -269,6 +271,24 @@ pub const WORDS: [u32; 338] = [
     0x0002_0a50,
     0x7e1e_0251, // v_mov_b32_e32 v15, s81
     0x501e_1e80, // v_add_co_ci_u32_e32 v15, vcc, 0, v15, vcc
+    0xbf0d_824b, // s_bitcmp1_b32 s75, 2
+    0xbf84_000f, // s_cbranch_scc0 clip_done
+    0xbf09_854a, // s_cmp_ge_u32 s74, 5
+    0xbf85_0054, // s_cbranch_scc1 done
+    0xbecc_0333, // s_mov_b32 s76, s51
+    0xbecd_0334, // s_mov_b32 s77, s52
+    0xbed0_0335, // s_mov_b32 s80, s53
+    0xbed1_0336, // s_mov_b32 s81, s54
+    0xbed2_0381, // s_mov_b32 s82, 1
+    0x8f52_4a52, // s_lshl_b32 s82, s82, s74
+    0xd70f_6a10, // v_add_co_u32 v16, vcc, s82, v14
+    0x0002_1c52,
+    0x5022_1e80, // v_add_co_ci_u32_e32 v17, vcc, 0, v15, vcc
+    0x7de6_1c4c, // v_cmpx_le_u64_e32 s[76:77], v[14:15]
+    0x7dec_2050, // v_cmpx_ge_u64_e32 s[80:81], v[16:17]
+    0x7de6_210e, // v_cmpx_le_u64_e32 v[14:15], v[16:17]
+    0xbf88_0047, // s_cbranch_execz done
+    // clip_done:
     0xbf0d_804b, // s_bitcmp1_b32 s75, 0
     0xbf85_002a, // s_cbranch_scc1 fill
     0xbf0d_814b, // s_bitcmp1_b32 s75, 1

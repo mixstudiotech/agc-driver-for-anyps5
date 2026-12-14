@@ -15,6 +15,7 @@ pub mod backend;
 pub mod error;
 pub mod gpu;
 pub mod ir;
+pub mod output;
 pub mod present;
 pub mod residency;
 pub mod scheduler;
@@ -27,30 +28,3 @@ pub use backend::wddm::{AdapterIdentity, Buffer, Device};
 
 #[cfg(all(feature = "libdrm-amdgpu", target_os = "linux"))]
 pub use backend::libdrm_amdgpu::{AdapterIdentity, Buffer, Device};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BackendKind {
-    None,
-    Wddm,
-    LibdrmAmdgpu,
-}
-
-impl BackendKind {
-    pub fn selected() -> Self {
-        if cfg!(all(feature = "wddm", target_os = "windows")) {
-            Self::Wddm
-        } else if cfg!(all(feature = "libdrm-amdgpu", target_os = "linux")) {
-            Self::LibdrmAmdgpu
-        } else {
-            Self::None
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Wddm => "wddm",
-            Self::LibdrmAmdgpu => "libdrm-amdgpu (runtime-unverified)",
-        }
-    }
-}

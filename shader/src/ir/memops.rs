@@ -162,9 +162,9 @@ pub static SMEM: &[MemOp] = &[
         LOAD,
         1,
         NOSRC,
-        N,
         Xlat::Rule(Rule::WaveId),
-        N,
+        Xlat::Rule(Rule::WaveId),
+        Xlat::Rule(Rule::WaveId),
     ),
 ];
 
@@ -956,7 +956,9 @@ pub fn image_coordinates(dim: u8) -> u8 {
     }
 }
 
-fn image_gradients(dim: u8) -> u8 {
+/// Derivatives per direction of an image with dimension `dim`: one per coordinate the
+/// footprint spans.
+pub fn image_gradients(dim: u8) -> u8 {
     match dim {
         0 | 4 => 1,
         2 => 3,

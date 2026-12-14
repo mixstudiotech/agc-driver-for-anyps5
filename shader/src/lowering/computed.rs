@@ -1,8 +1,9 @@
 //! PC-relative code and computed control flow.
 //!
-//! The translated program hands the guest only guest PCs. Guest memory stays mapped at the same
-//! addresses on the GPU, so data that a program reads relative to its own PC (constants after
-//! `s_endpgm`, jump tables) is read from the original guest bytes:
+//! The translated program hands the guest only guest PCs. PC-relative data must either remain
+//! mapped at those GPU addresses or be read through a proven immutable inline-data operand
+//! relocation ([`crate::ShaderInterface::inline_data`]); low ELF CPU addresses need not be GPU
+//! mappings. Neither case changes the guest PCs used by control flow or stored by the program:
 //!
 //! - `s_getpc_b64` becomes two `s_mov_b32` of the next instruction's guest address.
 //! - `s_call_b64` and `s_swappc_b64` write the guest return address.
@@ -12,7 +13,9 @@
 //!   program's dispatch stub, which maps the guest address to translated code through a table
 //!   of one word per guest code word, placed after the program by the encoder. Addresses the
 //!   table does not map (unlinked code of other programs, data, unmapped words) end the wave
-//!   at the miss stub.
+//!   at the miss stub. A program with a link cell ([`crate::link_requests`]) first stores the
+//!   target there: it takes the second stub below, which keeps the target, whether it has
+//!   linked regions or not.
 //!
 //! The stub (gfx1013 opcodes; `x` is the first dispatch SGPR, T the guest target in
 //! `x[0:1]`, B the guest base, N the guest code bytes) takes four SGPRs, so that a program
@@ -45,11 +48,18 @@
 //!
 //! Table entries are byte offsets from G, so the code needs no relocation when loaded.
 //!
+//! When no free dispatch SGPR block remains, a dedicated VGPR keeps every borrowed SGPR.
+//! The original target is captured before the guest return address is written, including when
+//! source and destination overlap. Dynamic table entries then name restore pads, which reload
+//! the saved SGPRs and branch to the real guest block. Static branches and fallthrough bypass
+//! these pads. Calls return guest PCs, and both call and return transfers restore their loans
+//! before any guest instruction executes. Lane saves and restores work with EXEC zero.
+//!
 //! With linked regions ([`crate::Linkage`]) the program's pcs run through the shader's words
 //! and then each region's, and the table covers them all. That stub takes eight SGPRs (`y`):
 //! it keeps SCC in y6 and G in `y[4:5]`, and finds the byte index span by span (y2 starts at
-//! N; A is a span's guest address, S its first pc and L its bytes), so no span may cross a
-//! 4 GiB boundary:
+//! N; A is a span's guest address, S its first pc and L its bytes). A shader crossing a 4 GiB
+//! boundary is split into two spans before emitting these checks:
 //!
 //! ```text
 //!     s_getpc_b64   y[4:5]
@@ -78,7 +88,8 @@ use super::waitcnt::encode_gfx10;
 use super::{derive, unsupported, Ctx};
 use crate::cfg::computed::{SOP1_GETPC_B64, SOP1_SETPC_B64, SOP1_SWAPPC_B64, SOPK_CALL_B64};
 use crate::ir::opcodes::{self, flag, Xlat};
-use crate::ir::{Fields, Instruction, InstructionFamily as F, JumpTarget, Operand, Smem};
+use crate::ir::{memops, Fields, Flat, FlatSegment, Instruction, InstructionFamily as F, JumpTarget, Operand, Smem, Vop3, VopExt};
+use crate::link_requests::{LinkCell, CELL_STATE, CELL_TARGET, PENDING_OFFSET, REQUESTED};
 use crate::CompileError;
 
 /// Block label of the dispatch stub; guest pcs, offsets into the program, stay far below it.
@@ -89,6 +100,16 @@ pub const MISS_LABEL: u32 = 0xffff_fff4;
 pub const DISPATCH_SGPRS: u8 = 4;
 /// SGPRs the dispatch sequence of a program with linked regions uses.
 pub const LINKED_DISPATCH_SGPRS: u8 = 8;
+
+/// Dedicated lanes survive only the dispatch transfer, until its restore landing pad.
+#[derive(Clone, Copy)]
+pub(super) struct DispatchSpill {
+    pub vgpr: u8,
+    pub count: u8,
+}
+
+const VOP3_READLANE_B32: u16 = 0x360;
+const VOP3_WRITELANE_B32: u16 = 0x361;
 
 const SOP1_MOV_B32: u16 = 0x03;
 const SOP1_MOV_B64: u16 = 0x04;
@@ -107,6 +128,8 @@ const SOPC_CMP_EQ_U32: u16 = 0x06;
 const SOPC_CMP_LG_U32: u16 = 0x07;
 const SOPC_CMP_LT_U32: u16 = 0x0a;
 const SOPP_ENDPGM: u16 = 0x01;
+const VOP1_MOV_B32: u16 = 0x01;
+const GLOBAL_STORE_DWORD: u16 = 0x1c;
 const SOPP_BRANCH: u16 = 0x02;
 const SOPP_WAITCNT: u16 = 0x0c;
 const SMEM_LOAD_DWORD: u16 = 0x00;
@@ -162,18 +185,88 @@ impl Ctx<'_> {
                         "computed jumps need SGPRs above the shader's own",
                     )
                 })?;
-                let copy = Fields::Sop1 {
-                    sdst: Operand::Sgpr(x),
-                    src0,
-                };
-                self.lower_gfx1013(inst, F::Sop1, SOP1_MOV_B64, copy)?;
+                if let Some(spill) = self.dispatch_spill {
+                    self.lower_gfx1013(inst, F::Sopp, SOPP_WAITCNT, Fields::Sopp { simm16: encode_gfx10(63, 7, 0) })?;
+                    for k in 0..spill.count {
+                        self.write_dispatch_lane(inst, Operand::Sgpr(x + k), k)?;
+                    }
+                }
+                self.capture_dispatch_target(inst, x, src0)?;
+                if let Some(spill) = self.dispatch_spill {
+                    for k in 0..2 {
+                        self.write_dispatch_lane(inst, Operand::Sgpr(x + k), spill.count + k)?;
+                    }
+                    self.restore_spills(inst)?;
+                    if inst.has_flag(flag::CALL) {
+                        self.write_address(inst, sdst, self.return_address(inst))?;
+                        if let Operand::Sgpr(first) = sdst {
+                            for k in 0..2 {
+                                let register = first + k;
+                                if (x..x + spill.count).contains(&register) {
+                                    self.write_dispatch_lane(inst, Operand::Sgpr(register), register - x)?;
+                                }
+                            }
+                        }
+                    }
+                    for k in 0..2 {
+                        self.read_dispatch_lane(inst, x + k, spill.count + k)?;
+                    }
+                    return self.branch(inst, DISPATCH_LABEL);
+                }
                 DISPATCH_LABEL
             }
         };
+        self.restore_spills(inst)?;
         if inst.has_flag(flag::CALL) {
             self.write_address(inst, sdst, self.return_address(inst))?;
         }
         self.branch(inst, destination)
+    }
+
+    fn capture_dispatch_target(&mut self, origin: &Instruction, first: u8, source: Operand) -> Result<(), CompileError> {
+        if source == Operand::Scc {
+            self.lower_gfx1013(origin, F::Sop2, SOP2_CSELECT_B32,
+                Fields::Sop2 { sdst: Operand::Sgpr(first), src0: Operand::InlineInt(1), src1: Operand::InlineInt(0) })?;
+            return self.lower_gfx1013(origin, F::Sop1, SOP1_MOV_B32,
+                Fields::Sop1 { sdst: Operand::Sgpr(first + 1), src0: Operand::InlineInt(0) });
+        }
+        let mask = match source {
+            Operand::VccZ => Operand::VccLo,
+            Operand::ExecZ => Operand::ExecLo,
+            _ => return self.lower_gfx1013(origin, F::Sop1, SOP1_MOV_B64,
+                Fields::Sop1 { sdst: Operand::Sgpr(first), src0: source }),
+        };
+        // A condition source is a zero-extended 0 or 1, not a pair of temporary SGPRs.
+        let select = |sdst| Fields::Sop2 { sdst: Operand::Sgpr(sdst), src0: Operand::InlineInt(1), src1: Operand::InlineInt(0) };
+        self.lower_gfx1013(origin, F::Sop2, SOP2_CSELECT_B32, select(first + 2))?;
+        self.lower_gfx1013(origin, F::Sopc, if self.wave64 { 0x12 } else { SOPC_CMP_EQ_U32 },
+            Fields::Sopc { src0: mask, src1: Operand::InlineInt(0) })?;
+        self.lower_gfx1013(origin, F::Sop2, SOP2_CSELECT_B32, select(first))?;
+        self.lower_gfx1013(origin, F::Sop1, SOP1_MOV_B32,
+            Fields::Sop1 { sdst: Operand::Sgpr(first + 1), src0: Operand::InlineInt(0) })?;
+        self.lower_gfx1013(origin, F::Sopc, SOPC_CMP_LG_U32,
+            Fields::Sopc { src0: Operand::Sgpr(first + 2), src1: Operand::InlineInt(0) })
+    }
+
+    fn write_dispatch_lane(&mut self, origin: &Instruction, value: Operand, lane: u8) -> Result<(), CompileError> {
+        let spill = self.dispatch_spill.expect("dispatch spill is allocated");
+        let fields = Vop3::new(Operand::Vgpr(spill.vgpr), [value, Operand::InlineInt(lane as i8), Operand::Raw(0)]);
+        self.lower_gfx1013(origin, F::Vop3, VOP3_WRITELANE_B32, Fields::Vop3(fields))
+    }
+
+    fn read_dispatch_lane(&mut self, origin: &Instruction, register: u8, lane: u8) -> Result<(), CompileError> {
+        let spill = self.dispatch_spill.expect("dispatch spill is allocated");
+        let fields = Vop3::new(Operand::Sgpr(register), [Operand::Vgpr(spill.vgpr), Operand::InlineInt(lane as i8), Operand::Raw(0)]);
+        self.lower_gfx1013(origin, F::Vop3, VOP3_READLANE_B32, Fields::Vop3(fields))
+    }
+
+    pub(super) fn restore_dispatch(&mut self, origin: &Instruction) -> Result<(), CompileError> {
+        let spill = self.dispatch_spill.expect("dispatch spill is allocated");
+        let first = self.dispatch.expect("dispatch SGPRs are allocated");
+        for k in 0..spill.count {
+            self.read_dispatch_lane(origin, first + k, k)?;
+        }
+        Ok(())
     }
 
     /// PS5 hardware gives a merged-stage front half its back half's address in `s[6:7]`; gfx11
@@ -253,7 +346,7 @@ impl Ctx<'_> {
         let sopc = |op, a, b| (F::Sopc, op, Fields::Sopc { src0: a, src1: b });
         let one = Operand::InlineInt(1);
         let zero = Operand::InlineInt(0);
-        if self.layout.regions.is_empty() {
+        if self.layout.regions.is_empty() && self.link_cell.is_none() {
             return self.narrow_dispatch_stub(origin, x, base, n);
         }
         self.host_sop1(origin, SOP1_GETPC_B64, s(4), Operand::Raw(0))?;
@@ -277,7 +370,16 @@ impl Ctx<'_> {
             .regions
             .iter()
             .map(|r| (r.address, r.start, r.bytes));
+        let mut checked_spans = Vec::new();
         for (address, start, bytes) in std::iter::once(own).chain(spans) {
+            address.checked_add(u64::from(bytes)).ok_or(CompileError::InvalidOptions("guest code address range overflows"))?;
+            let first = u64::from(bytes).min((1u64 << 32) - u64::from(address as u32)) as u32;
+            checked_spans.push((address, start, first));
+            if first < bytes {
+                checked_spans.push((address + u64::from(first), start + first, bytes - first));
+            }
+        }
+        for (address, start, bytes) in checked_spans {
             before_load.extend([
                 sop2(SOP2_SUB_U32, s(3), s(0), Operand::constant(address as u32)),
                 sop2(SOP2_ADD_U32, s(7), s(3), Operand::constant(start)),
@@ -396,7 +498,65 @@ impl Ctx<'_> {
     }
 
     pub(super) fn miss_stub(&mut self, origin: &Instruction) -> Result<(), CompileError> {
+        if let Some(cell) = self.link_cell {
+            self.link_request(origin, cell)?;
+        }
         self.lower_gfx1013(origin, F::Sopp, SOPP_ENDPGM, Fields::Sopp { simm16: 0 })
+    }
+
+    /// The target the wide dispatch stub could not map (in its first two SGPRs) into the
+    /// program's link cell, then the table's pending word, stored by one lane: the wave ends
+    /// after this, so EXEC and the stub's other SGPRs are free.
+    fn link_request(&mut self, origin: &Instruction, cell: LinkCell) -> Result<(), CompileError> {
+        let y = self.dispatch.expect("the dispatch SGPRs are allocated");
+        let (offset, data) = {
+            let v = self.regs.scratch_vgprs(2)?;
+            (v, v + 1)
+        };
+        let table = y + 2;
+        let one_lane = Fields::Sop1 { sdst: Operand::ExecLo, src0: Operand::InlineInt(1) };
+        self.lower_gfx1013(origin, F::Sop1, if self.wave64 { SOP1_MOV_B64 } else { SOP1_MOV_B32 }, one_lane)?;
+        for (half, value) in [(0, cell.table as u32), (1, (cell.table >> 32) as u32)] {
+            let fields = Fields::Sop1 { sdst: Operand::Sgpr(table + half), src0: Operand::Literal(value) };
+            self.lower_gfx1013(origin, F::Sop1, SOP1_MOV_B32, fields)?;
+        }
+        let stores = [
+            (cell.offset, Operand::Sgpr(y), CELL_TARGET),
+            (cell.offset, Operand::Sgpr(y + 1), CELL_TARGET + 4),
+            (cell.offset, Operand::InlineInt(REQUESTED as i8), CELL_STATE),
+            (0, Operand::InlineInt(1), PENDING_OFFSET),
+        ];
+        let info = memops::flat(GLOBAL_STORE_DWORD).expect("the global store");
+        let mut at = None;
+        for (index, (base, value, field)) in stores.into_iter().enumerate() {
+            let vmov = |vdst: u8, src0: Operand| Fields::Vop1 { vdst: Operand::Vgpr(vdst), src0, ext: VopExt::None };
+            if at != Some(base) {
+                // The pending word follows the cell's own: the runtime finds the cell whole.
+                if index != 0 {
+                    self.wait_for_stores(origin)?;
+                }
+                self.lower_gfx1013(origin, F::Vop1, VOP1_MOV_B32, vmov(offset, Operand::constant(base)))?;
+                at = Some(base);
+            }
+            self.lower_gfx1013(origin, F::Vop1, VOP1_MOV_B32, vmov(data, value))?;
+            let store = Fields::Flat(Flat {
+                segment: FlatSegment::Global,
+                vdst: 0,
+                vdata: data,
+                vaddr: offset,
+                saddr: Some(Operand::Sgpr(table)),
+                uses_vaddr: true,
+                offset: field as i32,
+                glc: false,
+                dlc: false,
+                slc: false,
+                lds: false,
+                kind: info.kind,
+                data_dwords: info.dwords,
+            });
+            self.lower_gfx1013(origin, F::Flat, GLOBAL_STORE_DWORD, store)?;
+        }
+        self.wait_for_stores(origin)
     }
 
     /// A host `s_getpc_b64`/`s_setpc_b64`, which the guest-PC lowering must not rewrite.
